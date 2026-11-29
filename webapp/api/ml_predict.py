@@ -66,6 +66,11 @@ _LABEL_DISPLAY = {
 _TRANSIENT = {"PETIR", "LAYANG", "HEWAN", "BENDA_ASING"}
 
 
+# Highest confidence a cause may carry when the record shows no relay
+# operate signal. Shared with models/predict.py.
+NO_RELAY_TRIP_CEILING = 0.75
+
+
 def _load_model() -> Optional[dict]:
     """Return the model bundle, loading it from disk at most once per process.
 
@@ -1552,6 +1557,14 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
         applied_caps.append({"name": "equipment_caution", "before": confidence, "after": new_conf, "reason": equipment_note.strip(" []")})
         confidence = new_conf
 
+    # A record with no relay operate signal (typically a standalone external
+    # DFR) carries the waveform alone: the same fault read by the relay at the
+    # other end has disagreed with it in real incidents.
+    if not row.get("protection_operated") and confidence > NO_RELAY_TRIP_CEILING:
+        applied_caps.append({"name": "no_relay_trip", "before": confidence, "after": NO_RELAY_TRIP_CEILING,
+                             "reason": "Rekaman tanpa sinyal trip rele (umumnya DFR eksternal): sebab hanya dari bentuk gelombang."})
+        confidence = NO_RELAY_TRIP_CEILING
+
     ranking = sorted(
         [{"cause": cls, "label": _LABEL_MAP.get(cls, cls), "confidence": round(float(p), 3)} for cls, p in zip(classes, calibrated_proba)],
         key=lambda x: x["confidence"], reverse=True,
@@ -1593,6 +1606,7 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
     meta = dict(meta)
     meta["calibration_method_used"] = calibration_method
     meta["margin"] = round(margin, 4)
+    meta["protection_operated"] = bool(row.get("protection_operated"))
 
     return {
         "fault_type": fault_type,
