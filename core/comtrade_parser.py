@@ -363,7 +363,19 @@ def _load_with_sanitized_cfg(com: Comtrade, cfg_path: Path, dat_path: Optional[s
             # header down to 2 fields when there wasn't a 3rd field to begin
             # with (a real 2-field pre-1999 header).
             if len(first_line_parts) > 3:
-                cfg_lines[0] = ",".join(first_line_parts[:3])
+                if re.fullmatch(r"\d{4}", first_line_parts[-1]):
+                    # "GI WONOSOBO_2,WADASLINTANG 1,2,1999": a comma inside the
+                    # device name; the revision is the last field.
+                    first_line_parts = [first_line_parts[0], " ".join(first_line_parts[1:-1]), first_line_parts[-1]]
+                else:
+                    first_line_parts = first_line_parts[:3]
+                cfg_lines[0] = ",".join(first_line_parts)
+            if len(first_line_parts) == 3 and first_line_parts[2] not in ("1991", "1999", "2013"):
+                # Recorders write revisions the parser does not know ("1997"
+                # from Sigra4, "19" from a Siemens 7SA522). Their dates are
+                # day first, as in 1999 and later.
+                first_line_parts[2] = "1999"
+                cfg_lines[0] = ",".join(first_line_parts)
             # Swap a date only when the order the parser will read it in puts
             # a value above 12 in the month: "26/05/2025" stays as it is in a
             # 1999 file ("NR,LINE_DISTANCE_RELAY,1999," from a NARI PCS-902)
