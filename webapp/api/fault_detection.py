@@ -243,7 +243,10 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
     if not is_fault:
         if voltage_live and has_current_step and peak_ratio >= ENERGIZATION_STEP_RATIO and not has_sag:
             capture_kind = "energization"
-        elif has_hard_sag and peak_ratio < CURRENT_STEP_RATIO and not has_unbalance:
+        elif (has_hard_sag and voltage_live and 0 < peak_ratio < CURRENT_STEP_RATIO
+              and not has_hard_unbalance):
+            # Current was measured and stayed put while the line voltage fell.
+            # peak_ratio of 0 means no usable current channel: not evidence.
             capture_kind = "voltage_loss"
         current_text = (
             f"arus naik {peak_ratio:.2f}x prefault tanpa voltage sag — beban/switching, bukan gangguan"

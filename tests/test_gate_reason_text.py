@@ -75,3 +75,12 @@ def test_a_strong_single_phase_to_ground_step_counts_without_sag():
     assert result.is_fault
     assert result.capture_kind is None
     assert any("satu fasa ke tanah" in r for r in result.reasons)
+
+
+def test_no_usable_current_is_not_a_voltage_loss_capture():
+    i = [np.zeros(400) for _ in range(3)]
+    v = _three(87)
+    for w in v:
+        w[200:] *= 0.3
+    result = detect_fault_presence(_payload(*i, *v))
+    assert not result.is_fault and result.capture_kind is None
