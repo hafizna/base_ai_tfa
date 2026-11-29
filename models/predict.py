@@ -67,6 +67,13 @@ MODEL_PATH = Path(__file__).parent / "petir_tree.pkl"
 # Same ceiling as webapp/api/ml_predict.NO_RELAY_TRIP_CEILING.
 NO_RELAY_TRIP_CEILING = 0.75
 
+# Temperature for the classifier's probabilities. Fitted 30 Nov 2026 by
+# minimising log loss on 150 records (UIT JBT, folder labels) that are absent
+# from data/features/labeled_features.csv and from its event groups, with
+# 3-fold event-grouped cross-fitting (per-fold T 3.28 to 4.29). Expected
+# calibration error fell from 0.217 at T=1.5 to 0.126. Refit after any retrain.
+CALIBRATION_TEMPERATURE = 3.7
+
 
 def _compute_cause_scores(row: dict) -> dict:
     """
@@ -591,7 +598,7 @@ def _generate_transformer_description(tf, xr: "TransformerClassificationResult")
     return "\n".join(lines)
 
 
-def _calibrate_proba(proba: np.ndarray, temperature: float = 1.5) -> np.ndarray:
+def _calibrate_proba(proba: np.ndarray, temperature: float = CALIBRATION_TEMPERATURE) -> np.ndarray:
     """
     Temperature-scale tree-ensemble probabilities to curb overconfidence.
 
@@ -986,7 +993,7 @@ def classify_file(cfg_path: str) -> ClassificationResult:
             # Temperature-scale the raw vote fractions before reporting.
             # Argmax and the relative ordering of cause_pcts are preserved;
             # the cap below is the hard ceiling for Tier 2 ML conviction.
-            proba = _calibrate_proba(proba, temperature=1.5)
+            proba = _calibrate_proba(proba, temperature=CALIBRATION_TEMPERATURE)
             confidence = float(proba.max())
 
             # Hard ceiling: even after calibration, tree ensembles can't
@@ -1082,7 +1089,7 @@ def classify_file(cfg_path: str) -> ClassificationResult:
                 tier=2,
                 rule_name=model_type,
                 evidence=(
-                    f"Classifier ML (kalibrasi T=1.5, plafon {_ml_ceiling:.0%}): "
+                    f"Classifier ML (kalibrasi T={CALIBRATION_TEMPERATURE:g}, plafon {_ml_ceiling:.0%}): "
                     f"{pred} ({confidence:.0%}){reclose_note}  "
                     f"dur={row.get('fault_duration_ms', 0):.0f}ms  "
                     f"peak_i={_peak_i:.0f}A  "
