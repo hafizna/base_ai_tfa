@@ -153,7 +153,15 @@ def parse_comtrade(cfg_path: str, dat_path: Optional[str] = None) -> Optional[Co
                 cfg_path,
             )
             warnings.append("Optional COMTRADE sidecar could not be decoded - loaded CFG/DAT only")
-            _load_without_optional_sidecars(com, cfg_path_obj, dat_path)
+            try:
+                com = Comtrade()
+                _load_without_optional_sidecars(com, cfg_path_obj, dat_path)
+            except Exception as exc:
+                # The CFG itself is not UTF-8 (e.g. "Ø" in a Sigra channel name).
+                logger.warning("CFG/DAT-only load failed for %s (%s), retrying with sanitized CFG", cfg_path, exc)
+                warnings.append("CFG is not UTF-8 - retrying with sanitized CFG")
+                com = Comtrade()
+                _load_with_sanitized_cfg(com, cfg_path_obj, dat_path)
         except Exception as exc:
             logger.warning(
                 "Primary COMTRADE load failed for %s (%s), retrying with sanitized CFG copy",
@@ -161,6 +169,7 @@ def parse_comtrade(cfg_path: str, dat_path: Optional[str] = None) -> Optional[Co
                 exc,
             )
             warnings.append("Primary COMTRADE parse failed - retrying with sanitized CFG")
+            com = Comtrade()
             _load_with_sanitized_cfg(com, cfg_path_obj, dat_path)
 
         if dat_path is None or not _path_exists(dat_path):
@@ -336,10 +345,7 @@ def _load_with_sanitized_cfg(com: Comtrade, cfg_path: Path, dat_path: Optional[s
         tmp_cfg = tmp_dir_path / cfg_path.name
         tmp_dat = None
 
-        try:
-            cfg_lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except Exception:
-            cfg_lines = []
+        cfg_lines = _read_cfg_lines(cfg_path)
 
         if cfg_lines:
             first_line_parts = [part.strip() for part in cfg_lines[0].split(",")]
@@ -376,6 +382,7 @@ def _load_with_sanitized_cfg(com: Comtrade, cfg_path: Path, dat_path: Optional[s
                         f"{second:02d}/{first:02d}/{match.group('year')}{match.group('rest')}"
                     )
 
+        cfg_lines = _repair_cfg_layout(cfg_lines)
         tmp_cfg.write_text("\n".join(cfg_lines), encoding="utf-8")
 
         if dat_path and _path_exists(dat_path):
@@ -384,6 +391,76 @@ def _load_with_sanitized_cfg(com: Comtrade, cfg_path: Path, dat_path: Optional[s
 
         com.load(str(tmp_cfg), str(tmp_dat) if tmp_dat else None)
 
+
+
+def _read_cfg_lines(cfg_path: Path) -> list[str]:
+    """CFG lines as text: UTF-8 when it is, else Windows-1252 / Latin-1 (some
+    recorders write "Ø" or "°" in channel names in a legacy code page)."""
+    try:
+        raw = cfg_path.read_bytes()
+    except Exception:
+        return []
+    for encoding in ("utf-8", "cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore").splitlines()
+
+
+_NEGATIVE_FRACTION_RE = re.compile(r"^(?P<head>.*\d{1,2}:\d{1,2}:)(?P<sec>\d{1,2})\.-(?P<frac>\d{1,9})(?P<tail>\s*)$")
+
+
+def _fix_negative_fraction(line: str) -> str:
+    """"22:14:11.-267000" (seen from some line differential relays) is
+    11 s minus 0.267 s: write it as "22:14:10.733000"."""
+    match = _NEGATIVE_FRACTION_RE.match(line)
+    if not match:
+        return line
+    sec = int(match.group("sec"))
+    frac = match.group("frac")
+    if sec == 0:
+        return line  # borrowing across a minute is not attempted
+    borrowed = 10 ** len(frac) - int(frac)
+    if borrowed == 10 ** len(frac):
+        return f"{match.group('head')}{sec:02d}.{0:0{len(frac)}d}{match.group('tail')}"
+    return f"{match.group('head')}{sec - 1:02d}.{borrowed:0{len(frac)}d}{match.group('tail')}"
+
+
+def _repair_cfg_layout(lines: list[str]) -> list[str]:
+    """Repair layout quirks the bundled parser cannot read.
+
+    - Analog lines whose optional ``primary,secondary,PS`` fields are empty
+      ("...,-16384,16384,,,") get ``1,1,P``.
+    - A missing line-frequency line (the sample-rate count directly after
+      the last status channel) gets 50 Hz inserted.
+    - Negative fractional seconds in the start/trigger times are rewritten.
+    """
+    if len(lines) < 2:
+        return lines
+    counts = [part.strip() for part in lines[1].split(",")]
+    try:
+        n_analog = int(re.sub(r"\D", "", counts[1]))
+        n_status = int(re.sub(r"\D", "", counts[2]))
+    except (IndexError, ValueError):
+        return lines
+    out = list(lines)
+    for idx in range(2, min(len(out), 2 + n_analog)):
+        parts = out[idx].split(",")
+        if len(parts) >= 10:
+            while len(parts) < 13:
+                parts.append("")
+            defaults = {10: "1", 11: "1", 12: "P"}
+            for pos, value in defaults.items():
+                if not parts[pos].strip():
+                    parts[pos] = value
+            out[idx] = ",".join(parts[:13])
+    freq_idx = 2 + n_analog + n_status
+    if freq_idx + 1 < len(out):
+        current, following = out[freq_idx].strip(), out[freq_idx + 1].strip()
+        if current.isdigit() and "," in following and "/" not in following:
+            out.insert(freq_idx, "50")
+    return [_fix_negative_fraction(line) for line in out]
 
 def _find_dat_file(cfg_path: Path) -> Optional[str]:
     """Auto-find .dat file corresponding to .cfg file."""
