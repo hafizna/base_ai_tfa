@@ -41,3 +41,37 @@ def test_balanced_quiet_record_keeps_the_balanced_wording():
     result = detect_fault_presence(_payload(*i, *v))
     assert not result.is_fault
     assert any(r.startswith("sistem seimbang") for r in result.reasons)
+
+
+def _three(amp, n=400):
+    return [_wave(amp, p, n) for p in (0, -120, 120)]
+
+
+def test_a_line_voltage_collapse_without_current_is_a_voltage_loss_capture():
+    i = _three(100)
+    v = _three(87)
+    for w in v:
+        w[200:] *= 0.3
+    result = detect_fault_presence(_payload(*i, *v))
+    assert not result.is_fault and result.capture_kind == "voltage_loss"
+
+
+def test_current_rising_from_near_zero_on_a_live_line_is_an_energization_capture():
+    i = _three(100)
+    for w in i:
+        w[:200] *= 0.01
+    v = _three(87)
+    result = detect_fault_presence(_payload(*i, *v))
+    assert not result.is_fault and result.capture_kind == "energization"
+
+
+def test_a_strong_single_phase_to_ground_step_counts_without_sag():
+    n = 400
+    ia, ib, ic = _three(20, n)
+    ia[200:] = _wave(2000, 0, n)[200:]  # phase A to ground, about 100x
+    v = _three(87, n)
+    v[0][200:] *= 0.95  # stiff bus-side VT: 5% sag only
+    result = detect_fault_presence(_payload(ia, ib, ic, *v))
+    assert result.is_fault
+    assert result.capture_kind is None
+    assert any("satu fasa ke tanah" in r for r in result.reasons)
