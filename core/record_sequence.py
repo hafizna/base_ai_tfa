@@ -110,7 +110,10 @@ def _reclose_attempts(payload, window, time_ms, refaults, sotf):
 
     contacts = sorted(e for e in (
         float(event["time"]) * 1000 for event in window.reclose_events
-        if event.get("source") == "breaker_position" and event.get("time") is not None
+        # A pole seen open and then carrying current again closed as surely as
+        # a contact says so (#48): the waveform close counts as a close here.
+        if event.get("source") in {"breaker_position", "waveform_phase"} and event.get("time") is not None
+        and event.get("cb_open_verified", True) is not False
     ))
     # Waveform/status-only returns can anchor a partial capture with a
     # subsequent trip, but cannot prove the breaker stayed closed.
@@ -156,6 +159,12 @@ def _reclose_attempts(payload, window, time_ms, refaults, sotf):
             failure = anchor
         outcome = "failed" if failure is not None else "unknown"
         if outcome == "unknown" and close is not None and reclaim is not None and time_ms[-1] >= horizon and horizon < limit:
+            outcome = "successful"
+        if outcome == "unknown" and close is not None and any(
+                event.get("source") == "waveform_phase" and event.get("success") is True
+                and event.get("time") is not None and abs(float(event["time"]) * 1000 - close) < 1e-6
+                for event in window.reclose_events):
+            # The waveform close already watched the pole stay closed long enough.
             outcome = "successful"
         episodes = [e for e in window.fault_episodes if e["inception_time_ms"] < anchor]
         attempts.append({"episode_index": episodes[-1]["episode_index"] if episodes else None,

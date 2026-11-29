@@ -236,8 +236,13 @@ def build_event_window(payload: dict) -> EventWindow:
         at = float(event["time"]) * 1000
         attempt = next((a for a in result.sequence["reclose_attempts"]
                         if at in (a["command_ms"], a["contact_close_ms"], a["observed_return_ms"], a["lockout_ms"])), None)
-        event["success"] = {"successful": True, "failed": False}.get(attempt["outcome"]) if attempt else None
-        event["dead_time_ms"] = attempt["dead_time_ms"] if attempt else None
+        sequence_success = {"successful": True, "failed": False}.get(attempt["outcome"]) if attempt else None
+        # The sequence decides when it can. A waveform pole close keeps its own
+        # reading (#48) where the sequence has no contact or command to time it.
+        keep_own = event.get("source") == "waveform_phase"
+        event["success"] = sequence_success if sequence_success is not None or not keep_own else event.get("success")
+        sequence_dead = attempt["dead_time_ms"] if attempt else None
+        event["dead_time_ms"] = sequence_dead if sequence_dead is not None or not keep_own else event.get("dead_time_ms")
     return result
 
 
