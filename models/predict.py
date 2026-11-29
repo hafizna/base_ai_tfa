@@ -64,6 +64,10 @@ from models.transformer_classifier import (
 MODEL_PATH = Path(__file__).parent / "petir_tree.pkl"
 
 
+# Same ceiling as webapp/api/ml_predict.NO_RELAY_TRIP_CEILING.
+NO_RELAY_TRIP_CEILING = 0.75
+
+
 def _compute_cause_scores(row: dict) -> dict:
     """
     Rule-based heuristic scores for each transient cause.
@@ -989,6 +993,10 @@ def classify_file(cfg_path: str) -> ClassificationResult:
             # distinguish petir vs layang-layang vs benda asing reliably
             # enough to warrant >92% conviction from waveform features alone.
             _ml_ceiling = 0.92
+            if prot.primary_protection.name == "UNKNOWN":
+                # No relay trip/zone signal (typically an external DFR):
+                # waveform evidence alone, capped lower.
+                _ml_ceiling = NO_RELAY_TRIP_CEILING
             if confidence > _ml_ceiling:
                 confidence = _ml_ceiling
 

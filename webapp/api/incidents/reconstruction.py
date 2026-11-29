@@ -28,6 +28,7 @@ from .. import ml_predict
 from ..storage import load_analysis
 from . import storage as incident_storage
 from .alignment import assess_alignment
+from .cause_weighting import assess_incident_cause
 from .episode_reasoning import build_episode_reasoning
 from .episodes import group_episodes
 from .episodes import _reclose_outcome as _record_reclose_outcome
@@ -200,6 +201,8 @@ def _physical_cause_evidence(
             "calibration_method": meta.get("calibration_method_used") or (meta.get("calibration") or {}).get("method"),
             "timing_source": meta.get("timing_source"),
             "timing_confidence": meta.get("timing_confidence"),
+            # None when the stored ML result predates this field.
+            "protection_operated": meta.get("protection_operated"),
             "raw_probabilities": result.get("raw_probabilities"),
             "calibrated_probabilities": result.get("calibrated_probabilities"),
             "applied_caps": result.get("applied_caps") or [],
@@ -242,6 +245,7 @@ def _physical_cause_evidence(
         "records": record_entries,
         "consistency": consistency,
         "incident_root_cause": "UNCONFIRMED",
+        "incident_cause_assessment": assess_incident_cause(record_entries),
     }
 
 
