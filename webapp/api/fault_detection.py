@@ -223,11 +223,24 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
             if has_current_step else
             f"arus tidak menunjukkan lonjakan gangguan sustained (peak {peak_ratio:.2f}x, RMS {rms_step_ratio:.2f}x prefault)"
         )
+        # Say what was measured: a sag or an unbalance below the combination
+        # the gate needs is still a sag or an unbalance.
+        sag_text = (
+            f"voltage sag {sag_pu * 100:.1f}%, tetapi tanpa lonjakan arus atau ketidakseimbangan yang cukup"
+            if has_sag else
+            f"tidak ada voltage sag kuat ({sag_pu * 100:.1f}%)"
+        )
+        unbalance_text = (
+            f"ketidakseimbangan urutan (I0/I1 {i0_i1 * 100:.1f}%, I2/I1 {i2_i1 * 100:.1f}%), "
+            "tetapi tanpa voltage sag yang cukup"
+            if has_unbalance else
+            f"sistem seimbang (I0/I1 {i0_i1 * 100:.1f}%, I2/I1 {i2_i1 * 100:.1f}%)"
+        )
         reasons = [
             "tidak ada proteksi beroperasi",
             current_text,
-            f"tidak ada voltage sag kuat ({sag_pu * 100:.1f}%)",
-            f"sistem seimbang (I0/I1 {i0_i1 * 100:.1f}%, I2/I1 {i2_i1 * 100:.1f}%)",
+            sag_text,
+            unbalance_text,
         ]
 
     return FaultDetection(
