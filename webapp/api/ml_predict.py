@@ -11,7 +11,7 @@ Pipeline order
 3. Tier 1 (models/rules.apply_rules) — deterministic structural rules
    (KONDUKTOR / GANGGUAN PERMANEN / CT anomaly / SOE mismatch)
 4. Tier 2 LightGBM predict_proba
-5. Probability calibration (fitted calibrator pickle if present, else T=1.5)
+5. Probability calibration (fitted calibrator pickle if present, else temperature scaling)
 6. Confidence caps (transient ambiguity, equipment caution, PETIR digital
    caution) — each cap is recorded in `applied_caps`
 7. Structured evidence (text + severity + weight) for richer UI rendering
@@ -69,6 +69,10 @@ _TRANSIENT = {"PETIR", "LAYANG", "HEWAN", "BENDA_ASING"}
 # Highest confidence a cause may carry when the record shows no relay
 # operate signal. Shared with models/predict.py.
 NO_RELAY_TRIP_CEILING = 0.75
+
+# Fallback temperature when no fitted calibrator pickle is present.
+# Fitted value and provenance: models/predict.CALIBRATION_TEMPERATURE.
+CALIBRATION_TEMPERATURE = 3.7
 
 
 def _load_model() -> Optional[dict]:
@@ -197,7 +201,7 @@ def _model_metadata(bundle: Optional[dict]) -> dict:
             "held_out_samples": calibrator_bundle.get("n_samples"),
         }
     else:
-        meta["calibration"] = {"method": "temperature_T1.5", "note": "no fitted calibrator found"}
+        meta["calibration"] = {"method": f"temperature_T{CALIBRATION_TEMPERATURE:g}", "note": "no fitted calibrator found"}
 
     _MODEL_META_CACHE = meta
     return meta
@@ -235,10 +239,10 @@ def _apply_calibrator(
     # Fallback: temperature scaling
     p = np.asarray(proba, dtype=float)
     p = np.clip(p, 1e-12, 1.0)
-    logits = np.log(p) / 1.5
+    logits = np.log(p) / CALIBRATION_TEMPERATURE
     logits -= logits.max()
     exp = np.exp(logits)
-    return exp / exp.sum(), "temperature_T1.5"
+    return exp / exp.sum(), f"temperature_T{CALIBRATION_TEMPERATURE:g}"
 
 
 # Severity / weight buckets for structured evidence.

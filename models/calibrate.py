@@ -5,7 +5,8 @@ Fit a probability calibrator on a held-out validation split, separately
 from the main training run. Produces ``models/proba_calibrator.pkl``.
 
 The webapp inference path in ``webapp/api/ml_predict.py`` prefers this
-fitted calibrator over the default temperature scaling (T=1.5) whenever
+fitted calibrator over the default temperature scaling
+(models/predict.CALIBRATION_TEMPERATURE) whenever
 the pickle is present, so the calibrator can be regenerated independently
 of the classifier (no need to re-train LightGBM).
 
