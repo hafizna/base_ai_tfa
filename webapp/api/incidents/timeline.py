@@ -160,7 +160,10 @@ def build_timeline(
                 provenance=provenance,
             ))
 
-        for episode in (window.get("fault_episodes") or [])[1:]:
+        additional = window.get("fault_episodes") or []
+        if window.get("method") != "dead_time_recording":
+            additional = additional[1:]
+        for episode in additional:
             for field, kind, label in (("inception_time_ms", "FAULT_INCEPTION", "Fault recurrence after reclose"),
                                        ("clearing_time_ms", "FAULT_CLEARING", "Recurring fault clearing")):
                 at = episode.get(field)

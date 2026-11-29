@@ -105,9 +105,9 @@ def test_a_reclose_inside_the_record_is_read_from_the_breaker_contacts():
     ])
     _reasoning, rows = _conclusions(payload)
     reclose = rows["trip_reclose"]
-    assert reclose["title"].startswith("Trip 1-pole R, SPAR, reclose berhasil setelah 1,0")
-    assert reclose["value"]["reclose_success"] is True
-    assert {"F6.4", "F6.5"} <= set(reclose["rules"])
+    assert reclose["title"].startswith("Trip 1-pole R, SPAR, reclose (hasil tidak dapat ditentukan)")
+    assert reclose["value"]["reclose_success"] is None
+    assert "F6.5" in reclose["rules"]
     # Times are from the detected fault start, so only their shape is checked.
     assert any(re.fullmatch(r"CB Closed A ph reset \+\d+,\d → aktif lagi \+1\d{3},\d ms\.", line)
                for line in reclose["evidence"])

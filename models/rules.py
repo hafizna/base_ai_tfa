@@ -5,11 +5,17 @@ Deterministic rules applied BEFORE the ML classifier.
 These rules handle cases with strong structural signals
 that do not require training data.
 
-Rules fire in priority order.  First match wins.
+All matches remain auditable. A cause/measurement diagnostic takes priority
+over context for the compatibility apply_rules entrypoint.
 """
 
 from dataclasses import dataclass
 from typing import Optional
+import hashlib
+from pathlib import Path
+
+RULES_VERSION = "v3.scope-audit-2026-10"
+RULES_SHA256 = hashlib.sha256(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 @dataclass
@@ -21,17 +27,18 @@ class RuleResult:
     scope: str = "cause"     # context rules must not bypass physical-cause inference
 
 
-def apply_rules(row: dict) -> Optional[RuleResult]:
+def evaluate_rules(row: dict) -> list[RuleResult]:
     """
     Apply all Tier 1 rules to a flat feature dict (one row of labeled_features.csv,
     or the equivalent dict produced by flatten_features in batch_extract.py).
 
-    Returns a RuleResult if a rule fires, else None (→ pass to Tier 2).
+    Returns all matching rules; context must not hide diagnostic evidence.
 
     Args:
         row: dict with keys matching labeled_features.csv columns
     """
 
+    results = []
     fault_count      = int(row.get("fault_count", 1))
     faulted_phases   = str(row.get("faulted_phases", ""))
     duration_ms      = float(row.get("fault_duration_ms", 0))
@@ -56,7 +63,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
     #   CT secondary / wiring / measurement trouble and must override PETIR.
     # ------------------------------------------------------------------
     if ct_anomaly:
-        return RuleResult(
+        results.append(RuleResult(
             label="PERALATAN RUSAK / ANOMALI PROTEKSI",
             confidence=0.82,
             rule_name="ct_measurement_anomaly",
@@ -65,7 +72,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
                 "Pola ini lebih konsisten dengan gangguan rangkaian CT/peralatan "
                 "daripada sambaran petir impulsif."
             ),
-        )
+        ))
 
     # ------------------------------------------------------------------
     # Rule 1 - Repeated episodes with multiple recorded phases.
@@ -78,7 +85,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
     reclose_succeeded = (reclose_ok is True or reclose_ok == "True")
     if (fault_count >= 2 and fault_count <= 20 and multi_phase_for
             and duration_ms > 80 and not reclose_succeeded):
-        return RuleResult(
+        results.append(RuleResult(
             label="GANGGUAN BERULANG: PERIKSA FASA PER EPISODE",
             confidence=0.85,
             rule_name="fault_on_reclose_phase_change",
@@ -89,7 +96,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
                 "perbandingan fasa per episode diperlukan; ini belum membuktikan kerusakan konduktor/tower. "
                 "Verifikasi dengan rekaman AR dan catatan operasi."
             ),
-        )
+        ))
 
     # ------------------------------------------------------------------
     # Rule 1b - SOE / waveform phase mismatch
@@ -106,7 +113,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
         and peak_i > 200
         and (v_ratio_spread >= 0.15 or healthy_v_ratio >= 0.92 or v2_v1_ratio >= 0.15)
     ):
-        return RuleResult(
+        results.append(RuleResult(
             label="PERALATAN RUSAK / ANOMALI PROTEKSI",
             confidence=0.78,
             rule_name="soe_waveform_phase_mismatch",
@@ -117,7 +124,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
                 f"V2/V1={v2_v1_ratio:.2f}) — indikasi anomali pengukuran/proteksi/peralatan; "
                 "jangan terima label PETIR tanpa verifikasi manual."
             ),
-        )
+        ))
 
     # ------------------------------------------------------------------
     # Rule 2 - Three-pole final trip with failed reclose
@@ -128,7 +135,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
     if ((reclose_ok is False or reclose_ok == "False")
             and trip_type == "three_pole"
             and peak_i > 50):
-        return RuleResult(
+        results.append(RuleResult(
             label="PEMULIHAN GAGAL PADA RECLOSE TEREKAM",
             confidence=0.75,
             rule_name="three_pole_failed_reclose",
@@ -139,7 +146,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
                 "pemulihan gagal pada percobaan reclose yang terekam. "
                 "Trip 3-pole tidak membuktikan gangguan 3-fasa atau penyebab mekanik."
             ),
-        )
+        ))
 
     # ------------------------------------------------------------------
     # Rule 3 - Explicit failed reclose, cause unknown
@@ -153,7 +160,7 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
     if ((reclose_ok is False or reclose_ok == "False")
             and duration_ms > 10
             and peak_i > 100):
-        return RuleResult(
+        results.append(RuleResult(
             label="PEMULIHAN GAGAL PADA RECLOSE TEREKAM",
             confidence=0.90,
             rule_name="explicit_failed_reclose",
@@ -163,7 +170,14 @@ def apply_rules(row: dict) -> Optional[RuleResult]:
                 f"peak_i={peak_i:.0f}A - pemulihan gagal pada percobaan reclose yang terekam. "
                 "Penyebab spesifik belum dapat ditentukan dari rekaman ini saja."
             ),
-        )
+        ))
 
-    # No rule fired → pass to Tier 2
-    return None
+    return results
+
+
+def apply_rules(row: dict) -> Optional[RuleResult]:
+    return select_rule(evaluate_rules(row))
+
+
+def select_rule(results: list[RuleResult]) -> Optional[RuleResult]:
+    return next((rule for rule in results if rule.scope != "context"), results[0] if results else None)

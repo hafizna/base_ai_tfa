@@ -18,7 +18,7 @@ from lightgbm import LGBMClassifier
 from sklearn.metrics import f1_score
 from sklearn.model_selection import StratifiedGroupKFold
 
-from models.build_dataset import identity, raw_files, read_feedback, select_feedback, pipeline_fingerprint, event_group
+from models.build_dataset import identity, read_feedback, select_feedback, pipeline_fingerprint, assign_event_groups
 from webapp.api.record_payload import record_to_payload
 from webapp.api.record_analysis import build_record_analysis
 from core.comtrade_parser import parse_comtrade
@@ -135,18 +135,30 @@ def build_context_dataset(inventory, output, training_dir=None, annotations=Path
                 row = json.loads(line)
                 feedback.setdefault(row["record_fingerprint"], []).append(row)
     selected = {key: select_feedback(rows) for key, rows in feedback.items()}
-    rows, seen = [], set()
+    rows, buckets, path_keys = [], {}, {}
     reader_sha = pipeline_fingerprint()
     for path in sources:
         try:
-            key = identity(path)
+            if str(path) not in path_keys:
+                path_keys[str(path)] = identity(path)
+            key = path_keys[str(path)]
         except (OSError, ValueError):
             continue
-        if key in seen:
-            continue
-        seen.add(key)
+        bucket = buckets.setdefault(key, {"record_fingerprint": key, "cfg_path": str(path), "aliases": []})
+        bucket["aliases"].append(str(path))
+    grouped_sources = list(buckets.values())
+    for source in grouped_sources:
+        source["aliases"] = json.dumps(sorted(set(source["aliases"])))
+    # Match cause CV grouping, including copied captures with changed CFGs.
+    # All aliases participate, even if only one capture has been reviewed.
+    assign_event_groups(grouped_sources)
+    for source in grouped_sources:
+        key = source["record_fingerprint"]
+        path = Path(source["cfg_path"])
         correction = selected.get(key)
         if not correction or correction.get("include_for_training") is False:
+            continue
+        if correction.get("parsing_correct") is False or correction.get("channel_mapping_correct") is False:
             continue
         targets = reviewed_targets(correction)
         if not targets:
@@ -154,7 +166,7 @@ def build_context_dataset(inventory, output, training_dir=None, annotations=Path
         record = parse_cff_bytes(path.read_bytes(), path.name) if path.suffix.lower() == ".cff" else parse_comtrade(str(path))
         analysis = build_record_analysis(key, record_to_payload(record))
         conclusions = {r["key"]: r for r in analysis.reasoning.get("conclusions", [])}
-        rows.append({"record_fingerprint": key, "event_group": event_group(path),
+        rows.append({"record_fingerprint": key, "event_group": source["event_group"],
                      "pipeline_fingerprint": reader_sha, "features": context_vector(analysis),
                      "feature_columns": CONTEXT_FEATURES,
                      "episode_signatures": analysis.episode_signatures,
@@ -169,6 +181,8 @@ def build_context_dataset(inventory, output, training_dir=None, annotations=Path
             trip_path=(conclusions.get("trip_path", {}).get("value") or {}).get("kind"),
             sotf_after_reclose=str(analysis.event_window.sequence.get("sotf_after_reclose")) if analysis.event_window else None,
         )
+    if pipeline_fingerprint() != reader_sha:
+        raise ValueError("Reader changed during context extraction; rerun before training")
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     Path(output).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     return rows
@@ -197,20 +211,31 @@ def train_context(dataset, output):
             reports[task] = {"status": "insufficient_independent_folds"}
             continue
         predictions = np.empty(len(y), dtype=object)
+        fold_audit = []
         clf = LGBMClassifier(n_estimators=100, max_depth=3, min_child_samples=3, class_weight="balanced", n_jobs=2, verbosity=-1)
         for train, test in folds:
+            if set(groups[train]) & set(groups[test]):
+                raise ValueError("Event leakage in context evaluation split")
             clf.fit(X.iloc[train], y[train])
             predictions[test] = clf.predict(X.iloc[test])
+            fold_audit.append({"train_groups": sorted(set(groups[train])), "test_groups": sorted(set(groups[test])),
+                "train_records": [samples[i]["record_fingerprint"] for i in train],
+                "test_records": [samples[i]["record_fingerprint"] for i in test]})
         baseline = np.array([str(r["baseline"].get(task) or "unknown") for r in samples])
         score = f1_score(y, predictions, labels=labels, average="macro", zero_division=0)
         base_score = f1_score(y, baseline, labels=labels, average="macro", zero_division=0)
         allowed = score > base_score + 1e-6
         reports[task] = {"status": "evaluated", "f1_macro": score, "rules_baseline_f1_macro": base_score,
-                         "promotion_allowed": bool(allowed), "records": len(samples)}
+                         "promotion_allowed": bool(allowed), "records": len(samples), "group_support": group_support,
+                         "folds": fold_audit,
+                         "out_of_fold": [{"record_fingerprint": row["record_fingerprint"], "event_group": row["event_group"],
+                             "target": str(target), "rules_prediction": str(old), "candidate_prediction": str(new)}
+                             for row, target, old, new in zip(samples, y, baseline, predictions)]}
         if allowed:
             clf.fit(X, y)
             models[task] = clf
-    report = {"reviewed_records": len(rows), "tasks": reports,
+    report = {"reviewed_records": len(rows), "pipeline_fingerprint": reader_sha, "tasks": reports,
+              "candidate_scope": "measured_context_features_not_episode_physical_cause_classifier",
               "note": "Learned context candidates never replace measured sequence/rules automatically."}
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     Path(output).with_suffix(".evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

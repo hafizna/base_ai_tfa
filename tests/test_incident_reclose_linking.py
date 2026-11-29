@@ -140,7 +140,8 @@ def _reconstruct(service, payloads):
 def test_reclose_record_with_breaker_status_is_a_reclose_capture():
     window = build_event_window(reclose_capture("2026-02-01T10:00:05.000"))
     assert window.method == "dead_time_recording"
-    assert window.reclose_events[0]["success"] is True
+    assert window.reclose_events[0]["success"] is None
+    assert window.sequence["mechanical_close_confirmed"] is True
     assert window.reclose_events[0]["time"] == pytest.approx(0.135, abs=1.0 / SR)
 
 
@@ -149,7 +150,7 @@ def test_reclose_record_without_breaker_status_is_recognised_from_the_waveform()
     assert window.method == "dead_time_recording"
     event = window.reclose_events[0]
     assert event["source"] == "waveform"
-    assert event["success"] is True
+    assert event["success"] is None
     assert event["time"] == pytest.approx(0.135, abs=0.5 / FREQ)  # within half a cycle
     # Before: the energization inrush read as a three-phase fault inception.
     assert window.faulted_phases == []
@@ -159,6 +160,7 @@ def test_breaker_auxiliary_contact_bounce_is_not_a_reopen():
     # Real case (Kudus-Jekulo #2): CB OPEN 1 -> 0 -> 1 -> 0 within 5 ms at the
     # close, line healthy afterwards — a successful reclose.
     payload = reclose_capture("2026-02-01T10:00:05.000")
+    payload["ar_reclaim_time_ms"] = 100
     samples = np.asarray(payload["status_channels"][0]["samples"])
     samples[(T >= 0.136) & (T < 0.140)] = 1
     payload["status_channels"][0]["samples"] = samples.tolist()
@@ -193,7 +195,7 @@ def test_reclose_record_gets_its_own_event_class_and_no_ai_cause():
 
     result = run_ml_prediction(payload)
     assert result["record_kind"] == "reclose_capture"
-    assert result["reclose_outcome"] == "successful"
+    assert result["reclose_outcome"] is None
     assert result["cause_ranking"] == []
 
 
@@ -207,12 +209,13 @@ def test_fault_reclose_refault_reconstructs_as_one_sequence(service, with_status
 
     assert [r.relationship_type for r in relationships] == ["RECLOSE_SEQUENCE", "REFAULT_AFTER_RECLOSE"]
     assert relationships[0].metrics["dead_time_s"] == pytest.approx(4.925, abs=0.03)
+    assert relationships[0].metrics["dead_time_source"] == "clearing_to_return_estimate"
     assert relationships[1].metrics["seconds_after_reclose"] == pytest.approx(5.685, abs=0.03)
     assert any(e["type"] == "SAME_FAULTED_PHASES_AS_RECLOSED_FAULT" for e in relationships[1].evidence_for)
 
     assert [ep.member_record_ids for ep in episodes] == [[fault_id, reclose_id], [refault_id]]
     first, second = episodes
-    assert first.reclose_outcome == "successful"
+    assert first.reclose_outcome is None
     assert first.observed_facts["reclose_dead_time_s"] == pytest.approx(4.925, abs=0.03)
     assert first.observed_facts["refault_after_reclose_s"] == pytest.approx(5.685, abs=0.03)
     assert second.relationship_to_previous == "REFAULT_AFTER_RECLOSE"
@@ -224,9 +227,22 @@ def test_fault_reclose_refault_reconstructs_as_one_sequence(service, with_status
     assert roles[fault_id]["evidence_role"] == roles[refault_id]["evidence_role"] == "inception"
 
     assert recon.protection_sequence_interpretation["event_class"] == "RECLOSE_THEN_REFAULT"
-    assert "REFAULT_AFTER_SUCCESSFUL_RECLOSE" in [h["hypothesis"] for h in recon.incident_hypotheses]
+    assert "REFAULT_AFTER_RECLOSE" in [h["hypothesis"] for h in recon.incident_hypotheses]
     assert "faulted again" in recon.narrative
 
+
+
+
+def test_cross_record_dead_time_uses_soe_edges_when_available(service):
+    first = fault_and_trip("2026-02-01T10:00:00.000")
+    first["status_channels"].append(_status("Any Pole Dead", 0.22))
+    second = reclose_capture("2026-02-01T10:00:05.000")
+    second["status_channels"].append(_status("A/R Close", 0.080, 0.16))
+    incident, _, _ = _reconstruct(service, [first, second])
+    relation = service.get_relationships(incident.incident_id)[0]
+    assert relation.relationship_type == "RECLOSE_SEQUENCE"
+    assert relation.metrics["dead_time_source"] == "pole_dead_to_ar_close"
+    assert relation.metrics["dead_time_s"] == pytest.approx(4.86, abs=0.002)
 
 def test_refault_preserves_cause_scores_and_adds_context(service, monkeypatch):
     from webapp.api.incidents import reconstruction

@@ -50,7 +50,7 @@ def test_one_record_preserves_two_episodes_and_sotf_after_reclose():
     assert len(window.fault_episodes) == 2
     assert features["fault_count"] == 2
     assert features["reclose_successful"] is False
-    assert features["digital_ar_dead_time_ms"] > 1000
+    assert features["digital_ar_dead_time_ms"] == 947.5
     assert window.sequence["mechanical_close_confirmed"] is True
     assert window.sequence["restoration_outcome"] == "failed"
     assert window.sequence["sotf_after_reclose"] is True
@@ -96,6 +96,52 @@ def test_current_through_the_pole_again_confirms_the_close_without_contacts():
     assert close["success"] is False
     assert abs(close["command_time"] - 1.5) < 0.01
     assert 950 < close["dead_time_ms"] < 1100
+
+
+
+def test_reclose_success_requires_configured_and_observed_reclaim(monkeypatch):
+    monkeypatch.delenv("TFA_AR_RECLAIM_TIME_MS", raising=False)
+    payload = full_reclose_refault_payload()
+    time = np.asarray(payload["time"])
+    for ch in payload["status_channels"]:
+        if ch["name"] == "CB Aux B (52-A)":
+            ch["samples"] = [1 if at >= 1.6 else value for at, value in zip(time, ch["samples"])]
+        elif ch["name"] != "A/R Close":
+            ch["samples"] = [0 if at >= 1.6 else value for at, value in zip(time, ch["samples"])]
+    # Isolate the contact state machine from a synthetic analog refault.
+    from core.record_sequence import record_sequence
+
+    window = build_event_window(full_reclose_refault_payload())
+    window.fault_episodes = window.fault_episodes[:1]
+    window.reclose_events[0]["reopen_time_ms"] = None
+    assert record_sequence(payload, window)["restoration_outcome"] == "unknown"
+    payload["ar_reclaim_time_ms"] = 1500
+    assert record_sequence(payload, window)["restoration_outcome"] == "unknown"
+    payload["ar_reclaim_time_ms"] = 1000
+    assert record_sequence(payload, window)["restoration_outcome"] == "successful"
+    payload["status_channels"].append({"name": "Any Trip", "samples": (time >= 2.3).astype(int).tolist()})
+    assert record_sequence(payload, window)["restoration_outcome"] == "failed"
+
+
+def test_rawalo_soe_command_dead_time_and_separate_lockout():
+    from core.event_analysis import EventWindow
+    from core.record_sequence import record_sequence
+
+    time_ms = np.array([0, 39.94, 1001.73, 1089.92, 1101.57, 1141.50, 1143.17, 1200])
+    payload = {"time": (time_ms / 1000).tolist(), "status_channels": [
+        {"name": "Any Pole Dead", "samples": [0, 1, 1, 0, 0, 1, 1, 1]},
+        {"name": "A/R Close", "samples": [0, 0, 1, 1, 0, 0, 0, 0]},
+        {"name": "SOTF/TOR Trip", "samples": [0, 0, 0, 0, 1, 1, 1, 1]},
+        {"name": "All Pole Dead", "samples": [0, 0, 0, 0, 0, 0, 1, 1]},
+    ]}
+    window = EventWindow(0, 0, 0, 0, None, None, None, "test", 1.0,
+                         reclose_events=[{"source": "breaker_position", "time": 1.08992}])
+    attempt = record_sequence(payload, window)["reclose_attempts"][0]
+    assert attempt["outcome"] == "failed"
+    assert attempt["dead_time_ms"] == 961.79
+    assert np.isclose(attempt["failure_ms"], 1101.57)
+    assert np.isclose(attempt["all_pole_dead_ms"], 1143.17)
+    assert attempt["lockout_ms"] is None
 
 
 def test_sotf_enable_is_not_a_sotf_trip():

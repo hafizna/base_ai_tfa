@@ -215,7 +215,7 @@ class AIFaultFeatures(BaseModel):
     fault_inception_angle_deg: float
     fault_duration_ms: float
     prefault_load_a: float
-    impedance_at_trip_ohm: float
+    impedance_at_trip_ohm: Optional[float]
     waveform_asymmetry: float
     dc_offset: float
     ar_result: Optional[str]   # "successful" | "failed" | None

@@ -74,6 +74,11 @@ def _verified_reclose_events(record: IncidentRecord) -> list[dict]:
 
 
 def _reclose_outcome(record: IncidentRecord) -> Optional[str]:
+    # The record's own sequence reading wins when it counted reclose attempts.
+    sequence = ((record.canonical_snapshot or {}).get("event_window") or {}).get("sequence") or {}
+    if "reclose_attempts" in sequence:
+        outcome = sequence.get("restoration_outcome")
+        return outcome if outcome in {"successful", "failed"} else None
     events = _verified_reclose_events(record)
     if not events:
         return None
@@ -135,6 +140,8 @@ def _other_recorders(
             "fct_ms": trace.get("fct_ms"),
             "fault_start_difference_ms": (tie.metrics or {}).get("fault_start_difference_ms") if tie else None,
             "reclose_outcome": outcomes[-1] if outcomes else None,
+            "reclose_observed": any((member.canonical_snapshot or {}).get("protection_interpretation", {})
+                                    .get("event_class") == "RECLOSE_CAPTURE" for member in members),
             "reclose_dead_time_s": dead_times[-1] if dead_times else None,
             "reclose_record_id": reclose_record.incident_record_id if reclose_record else None,
             "open_at_end_phases": sorted({p for r in members for p in _open_at_end_phases(r)}),
@@ -291,11 +298,15 @@ def group_episodes(
             # The next record shows the fault already present as the breaker
             # closed: whatever that reclose looked like on its own, it failed.
             reclose_outcome = "failed"
-        dead_times = [m["dead_time_s"] for m in internal_metrics if m.get("dead_time_s") is not None]
-        dead_times += [d for d in (_in_record_dead_time_s(r) for r in main) if d is not None]
+        dead_times = [m for m in internal_metrics if m.get("dead_time_s") is not None]
+        dead_times += [
+            {"dead_time_s": d, "dead_time_source": "in_record_trip_to_close"}
+            for d in (_in_record_dead_time_s(r) for r in main) if d is not None
+        ]
         sequence_facts: dict = {}
         if dead_times:
-            sequence_facts["reclose_dead_time_s"] = dead_times[-1]
+            sequence_facts["reclose_dead_time_s"] = dead_times[-1]["dead_time_s"]
+            sequence_facts["reclose_dead_time_source"] = dead_times[-1].get("dead_time_source")
         opened_by = boundary_relationships[idx]
         if opened_by is not None and opened_by.relationship_type == "REFAULT_AFTER_RECLOSE":
             sequence_facts["seconds_after_previous_reclose"] = (opened_by.metrics or {}).get("seconds_after_reclose")

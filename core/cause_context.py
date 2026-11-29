@@ -14,15 +14,17 @@ def recorded_context(window) -> dict:
     return {
         "scope": "recorded_interval_only",
         "restoration_outcome": outcome,
+        "reclose_attempts": sequence.get("reclose_attempts") or [],
         "mechanical_close_confirmed": bool(sequence.get("mechanical_close_confirmed")),
         "refault_after_reclose": bool(sequence.get("refault_after_reclose")),
         "sotf_after_reclose": bool(sequence.get("sotf_after_reclose")),
-        "episode_count": len(window.fault_episodes or []) or (1 if window.inception_idx is not None else 0),
+        "episode_count": sequence.get("episode_count", len(window.fault_episodes or [])),
         "timing_confidence": window.confidence,
         "outcome_is_physical_cause": False,
+        "electrical_recovery": sequence.get("electrical_recovery") or {},
         "summary": {
             "failed": "Pemulihan gagal pada percobaan reclose yang terekam; penyebab fisik dinilai terpisah.",
-            "successful": "Pemulihan bertahan sampai akhir rekaman; penyebab fisik dinilai terpisah.",
+            "successful": "Pemulihan bertahan selama waktu reclaim yang dikonfigurasi; penyebab fisik dinilai terpisah.",
         }.get(outcome, "Hasil pemulihan belum dapat ditentukan dari rekaman ini."),
     }
 

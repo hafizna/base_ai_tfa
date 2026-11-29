@@ -1,3 +1,4 @@
+import { inferEpisodeContext, type EpisodeContext } from "./incidentContext";
 /**
  * The incident page's story: what happened in order, what the sequence
  * pattern and the per-record AI say about the cause, and what to check next —
@@ -105,6 +106,7 @@ export interface FaultRef {
 }
 
 export interface IncidentStory {
+  contexts: EpisodeContext[];
   chips: Chip[];
   headline: string;
   narrative: string;
@@ -412,6 +414,7 @@ const HEADLINES: Record<string, string> = {
 };
 
 const PATTERNS: Record<string, { headline: string; contact: boolean | null }> = {
+  REFAULT_AFTER_RECLOSE: { headline: "Gangguan berulang setelah reclose", contact: true },
   REFAULT_AFTER_SUCCESSFUL_RECLOSE: { headline: "Indikasi kontak fisik (pohon / benda asing)", contact: true },
   FAILED_RECLOSE_INDICATES_PERMANENT_FAULT: { headline: "Indikasi gangguan permanen", contact: true },
   ESCALATING_PHASE_INVOLVEMENT: { headline: "Indikasi kontak fisik yang meluas", contact: true },
@@ -467,12 +470,16 @@ function patternText(h: IncidentHypothesis, views: EpisodeView[]): string {
     first && second && first.episode.faulted_phases.join() === second.episode.faulted_phases.join(),
   );
   switch (h.hypothesis) {
+    case "REFAULT_AFTER_RECLOSE":
     case "REFAULT_AFTER_SUCCESSFUL_RECLOSE": {
       const s = second?.refaultAfterS ?? first?.refaultAfterS;
       const when = s !== null && s !== undefined ? `${formatNumber(s)} detik` : "beberapa detik";
       const where = samePhases
         ? `di fasa yang sama (${phaseLabel(first.episode.faulted_phases)})`
         : `di fasa ${phaseLabel(second?.episode.faulted_phases ?? [])}`;
+      if (h.hypothesis === "REFAULT_AFTER_RECLOSE") {
+        return `Gangguan muncul lagi ${when} setelah line kembali bertegangan, ${where}. Status reclaim belum terverifikasi.`;
+      }
       return (
         `Gangguan muncul lagi ${when} setelah reclose berhasil, ${where}. Artinya penyebab gangguan pertama ` +
         "masih ada saat line diberi tegangan lagi — khas kontak fisik, bukan sambaran petir tunggal."
@@ -875,11 +882,12 @@ function buildChecklist(
   reconstruction: ReconstructionOut,
   views: EpisodeView[],
   pattern: { contact: boolean | null } | null,
+  contexts: EpisodeContext[],
 ): ChecklistItem[] {
   const items: ChecklistItem[] = [];
   const first = views[0];
   const missing = new Set(incident.missing_evidence.map((m) => m.type));
-  if (first && pattern?.contact) {
+  if (first && pattern?.contact && contexts[0]?.kind === "line") {
     items.push({
       id: "row",
       title: "Inspeksi ROW di sekitar titik gangguan",
@@ -887,7 +895,7 @@ function buildChecklist(
     });
   }
   const firstTime = first?.fault?.inceptionAbs ?? null;
-  if (firstTime !== null) {
+  if (firstTime !== null && contexts[0]?.kind === "line") {
     const hhmm = formatClock(firstTime).slice(0, 5);
     items.push({
       id: "lds",
@@ -896,7 +904,7 @@ function buildChecklist(
     });
   }
   const aided = views.find((v) => v.trip?.aided && v.trip.zones.length > 0 && !v.trip.zones.includes(1));
-  if (aided) {
+  if (aided && contexts.some((c) => c.number === aided.number && c.kind === "line")) {
     items.push({
       id: "remote-z1",
       title: "Konfirmasi Zone 1 di GI lawan",
@@ -905,17 +913,15 @@ function buildChecklist(
         "gangguan kemungkinan dekat GI lawan. Rekaman GI lawan menunjukkan Z1 dan sinyal send-nya.",
     });
   }
-  const hasRemote =
-    incident.records.some((r) => r.attachment_role === "REMOTE_END") ||
-    views.some((v) => v.others.some((o) => !o.same_station));
-  items.push({
-    id: "two-ended",
-    title: "Lokasi gangguan dari dua ujung",
-    detail: hasRemote
-      ? "Rekaman GI lawan sudah dilampirkan — hitung lokasi gangguan."
-      : "Tambahkan rekaman GI lawan untuk menghitung lokasi gangguan dari dua ujung.",
-    link: { label: "Hitung lokasi (Double Ended FL)", to: "/de-fl" },
-  });
+  if (contexts.some((c) => c.kind === "line")) {
+    items.push({ id: "two-ended", title: "Lokasi gangguan pada penghantar",
+      detail: "Verifikasi pasangan rekaman per episode dan parameter penghantar sebelum menghitung jarak dari dua ujung.",
+      link: { label: "Buka Double Ended FL", to: "/de-fl" } });
+  }
+  if (contexts.some((c) => c.kind !== "line") || contexts.length === 0) {
+    items.push({ id: "context-review", title: "Tinjau konteks dan zona gangguan",
+      detail: "Lengkapi pemetaan kanal, topologi dan batas CT. Periksa gangguan internal atau eksternal sebelum memilih analisis lokasi." });
+  }
   if (reconstruction.same_bay_status === "MISMATCH_REQUIRES_REVIEW") {
     items.push({
       id: "same-bay",
@@ -1043,6 +1049,12 @@ export function buildIncidentStory(incident: IncidentOut, reconstruction: Recons
   const records = orderedRecords(incident, reconstruction).map((r) => readFacts(r, placements.get(r.incident_record_id) ?? null));
   const factsById = new Map(records.map((f) => [f.record.incident_record_id, f]));
   const views = buildEpisodeViews(reconstruction, factsById);
+  const contexts = views.map((v) => {
+    const episodeRecords = records.filter((r) => r.record.inclusion_status !== "EXCLUDED" && v.episode.member_record_ids.includes(r.record.incident_record_id));
+    const includedIds = new Set(episodeRecords.map((r) => r.record.incident_record_id));
+    const hasRemote = v.others.some((o) => !o.same_station && o.member_record_ids.some((id) => includedIds.has(id))) || episodeRecords.some((r) => r.record.attachment_role === "REMOTE_END");
+    return inferEpisodeContext(incident, v.episode.episode_id, v.number, episodeRecords.map((r) => r.record), hasRemote);
+  });
   const line = lineName(incident, views, records);
 
   const eventClass = reconstruction.protection_sequence_interpretation?.event_class ?? "";
@@ -1095,13 +1107,14 @@ export function buildIncidentStory(incident: IncidentOut, reconstruction: Recons
 
   return {
     chips,
+    contexts,
     headline: HEADLINES[eventClass] ?? "Urutan gangguan",
     narrative: buildNarrative(line, views),
     tiles,
     sequenceMeta: `Dari ${records.length} rekaman${station ? ` · waktu menurut jam DFR ${station}` : ""}`,
     sequence: buildSequence(views),
     cause,
-    checklist: buildChecklist(incident, reconstruction, views, signal ? PATTERNS[signal.hypothesis] : null),
+    checklist: buildChecklist(incident, reconstruction, views, signal ? PATTERNS[signal.hypothesis] : null, contexts),
     records: buildRecordRows(records, views),
     faults: views.map((v) => {
       const at = v.fault?.inceptionAbs ?? isoToMs(v.episode.start_iso);

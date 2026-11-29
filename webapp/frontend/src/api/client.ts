@@ -211,6 +211,7 @@ export interface CanonicalEventWindow {
 }
 
 export interface RecordSequence {
+  electrical_recovery?: { voltage_recovered_ms: Record<string, number>; load_current_return_ms: Record<string, number>; current_absence_is_breaker_open: boolean };
   episode_count: number;
   mechanical_close_confirmed: boolean;
   restoration_outcome: "successful" | "failed" | "unknown";
@@ -643,13 +644,24 @@ export async function fetchElectricalParams21(analysisId: string) {
     i_pos_seq_a?: number;
     i_neg_seq_a?: number;
     i_zero_seq_a?: number;
-    z_at_inception_ohm?: number;
+    z_stable_ohm?: number;
     z_min_ohm?: number;
     r_at_fault_ohm?: number;
     x_at_fault_ohm?: number;
     rx_ratio?: number;
     z_angle_deg?: number;
-    ar_dead_time_ms?: number;
+    ar_dead_time_ms?: number | null;
+    episodes?: Array<{
+      episode_index: number;
+      phases: Record<string, { i_peak_a?: number; v_sag_pct?: number; z_stable_ohm?: number }>;
+    }>;
+    reclose_attempts?: Array<{
+      episode_index: number | null;
+      dead_time_ms: number | null;
+      contact_close_ms: number | null;
+      lockout_ms: number | null;
+      outcome: "successful" | "failed" | "unknown";
+    }>;
     no_fault?: boolean;
     no_fault_reasons?: string[];
     peak_to_prefault_ratio?: number;
@@ -694,7 +706,7 @@ export async function extractFeatures21(analysisId: string) {
     fault_inception_angle_deg: number;
     fault_duration_ms: number;
     prefault_load_a: number;
-    impedance_at_trip_ohm: number;
+    impedance_at_trip_ohm: number | null;
     waveform_asymmetry: number;
     dc_offset: number;
     ar_result: "successful" | "failed" | null;

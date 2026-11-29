@@ -13,7 +13,7 @@ interface Features {
   fault_inception_angle_deg: number;
   fault_duration_ms: number;
   prefault_load_a: number;
-  impedance_at_trip_ohm: number;
+  impedance_at_trip_ohm: number | null;
   waveform_asymmetry: number;
   dc_offset: number;
   ar_result: "successful" | "failed" | null | "";
@@ -23,7 +23,7 @@ const EMPTY_FEATURES: Features = {
   fault_inception_angle_deg: 0,
   fault_duration_ms: 0,
   prefault_load_a: 0,
-  impedance_at_trip_ohm: 0,
+  impedance_at_trip_ohm: null,
   waveform_asymmetry: 0,
   dc_offset: 0,
   ar_result: null,

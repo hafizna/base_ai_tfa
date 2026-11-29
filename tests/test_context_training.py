@@ -67,4 +67,7 @@ def test_learned_context_candidate_needs_independent_groups_and_beats_rules_base
     candidate = tmp_path / "context.pkl"
     report = train_context(dataset, candidate)
     assert report["tasks"]["restoration_outcome"]["promotion_allowed"]
+    for fold in report["tasks"]["restoration_outcome"]["folds"]:
+        assert not set(fold["train_groups"]) & set(fold["test_groups"])
+    assert len(report["tasks"]["restoration_outcome"]["out_of_fold"]) == len(rows)
     assert candidate.exists()

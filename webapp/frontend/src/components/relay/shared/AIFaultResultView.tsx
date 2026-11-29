@@ -133,8 +133,8 @@ export default function AIFaultResultView({
             </div>
             <div className={styles.aiVerdictMeta}>
               <span>
-                Rekaman dimulai saat CB terbuka (dead time) — gangguannya ada di rekaman sebelumnya.
-                Klasifikasi penyebab dijalankan pada rekaman gangguan itu, bukan di sini; lampirkan
+                Rekaman dimulai saat CB terbuka (dead time); gangguan awal ada di rekaman sebelumnya.
+                Capture ini juga dapat memuat gangguan berikutnya. Penyebab ditahan karena referensi awal tidak lengkap; lampirkan
                 keduanya dalam satu insiden untuk melihat urutan trip → dead time → reclose.
               </span>
             </div>

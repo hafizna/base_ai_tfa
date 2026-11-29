@@ -25,7 +25,8 @@ Pembacaan file asli setelah perbaikan:
 | Jumlah episode | 2 |
 | Durasi episode awal | 68,2 ms |
 | Durasi episode berikutnya (waveform) | sekitar 77,3 ms |
-| Dead time dari kontak PMT | 1.051,6 ms |
+| Dead time dari Any Pole Dead ON hingga perintah A/R Close | 961,79 ms |
+| Perintah A/R Close hingga kontak PMT menutup | 88,19 ms |
 | Kontak PMT menutup | sekitar 1.599,1 ms pada time axis rekaman |
 | SOTF/TOR Trip aktif | sekitar 1.610,8 ms pada time axis rekaman |
 | Hasil pemulihan | gagal / refault setelah reclose |
@@ -64,3 +65,33 @@ restoration outcome, dan SOTF-after-reclose. Ini belum cukup untuk melatih dan
 memvalidasi model konteks; tidak ada bobot konteks baru yang diklaim terlatih.
 Engine pembacaan/penalaran telah diperbaiki dan pipeline feedback konteks siap
 menerima review kasus lain. Lihat [`TRAINING_PIPELINE.md`](../TRAINING_PIPELINE.md).
+
+
+## Pengukuran episode dan reclaim
+
+Bukti, panel, dan PDF menggunakan V sag RMS per episode terhadap satu siklus
+pra-gangguan pada fasa yang sama. Episode lanjutan memakai baseline sehat
+episode pertama jika tersedia. Impedansi semu fasa memakai DFT satu siklus,
+mulai 1?1,5 siklus setelah inception dan selesai sebelum trip atau clearing.
+Rekaman yang terlalu singkat menampilkan nilai kosong. Pada Rawalo, jalur ini
+menghasilkan V sag fasa S sekitar 49,4% dan 47,7% untuk dua episode. Kedua
+episode tidak memiliki jendela DFT pra-trip yang cukup panjang.
+
+Untuk pengujian lokal dengan setting relai diketahui, isi
+`ar_reclaim_time_ms` pada payload analisis atau set
+`TFA_AR_RECLAIM_TIME_MS` sebelum menjalankan backend jika satu setting
+berlaku untuk seluruh rekaman yang diuji. Keberhasilan memerlukan kontak
+PMT tertutup hingga reclaim terlewati. Tanpa setting atau durasi yang cukup,
+hasil tetap belum terverifikasi. Trip ulang tetap menjadi bukti gagal.
+`All Pole Dead` menunjukkan semua pole terbuka. Lockout membutuhkan bit
+lockout terpisah.
+
+Jika episode tersebar di dua rekaman dengan waktu yang dapat disejajarkan,
+dead time SOE memakai `Pole Dead ON` di rekaman pertama dan `A/R Close` di
+rekaman berikutnya. Bila salah satu status tidak tersedia, rekonstruksi
+menandai sumber interval historis sebagai estimasi dari clearing ke return.
+
+Fitur V sag lama tetap ada pada masukan model yang sudah dilatih. Angka yang
+ditampilkan kepada pengguna berasal dari pengukuran episode. Skor model
+adalah hipotesis penyebab, dan estimasi arus stroke dari LDS/Vaisala diperlukan
+sebelum menilai mekanisme SF/BFO.

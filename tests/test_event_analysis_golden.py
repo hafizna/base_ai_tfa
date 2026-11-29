@@ -41,7 +41,7 @@ def test_golden_no_fault_trigger():
 
 
 # 2. Transient single-phase-to-ground fault with successful reclose.
-def test_golden_transient_slg_successful_reclose():
+def test_golden_transient_slg_with_ar_success_bit_without_contact():
     payload = sr.transient_slg_successful_reclose()
     window = build_event_window(payload)
     assert window.method == "status_channel"
@@ -51,7 +51,7 @@ def test_golden_transient_slg_successful_reclose():
     assert window.fault_duration_ms == pytest.approx(100.0, abs=3.0)
     assert window.faulted_phases == ["A"]
     assert len(window.reclose_events) == 1
-    assert window.reclose_events[0]["success"] is True
+    assert window.reclose_events[0]["success"] is None
 
     analysis = build_record_analysis("golden-2", payload)
     assert len(analysis.fault_episodes) == 1
@@ -66,7 +66,8 @@ def test_golden_permanent_fault_failed_reclose():
     assert window.inception_time_ms == pytest.approx(312.5, abs=2.0)
     assert window.faulted_phases == ["A"]
     assert len(window.reclose_events) == 1
-    assert window.reclose_events[0]["success"] is False
+    assert window.sequence["restoration_outcome"] == "failed"
+    assert window.sequence["reclose_attempts"][0]["lockout_ms"] is not None
 
 
 # 4. Status trip appears later than waveform inception.
@@ -95,7 +96,8 @@ def test_golden_recording_starts_in_dead_time():
     assert window.fault_duration_ms is None
     assert window.clearing_time_ms is None
     assert len(window.reclose_events) == 1
-    assert window.reclose_events[0]["success"] is True
+    assert window.reclose_events[0]["success"] is None
+    assert window.sequence["mechanical_close_confirmed"] is True
     assert any("dead time" in w.lower() for w in window.warnings)
 
 

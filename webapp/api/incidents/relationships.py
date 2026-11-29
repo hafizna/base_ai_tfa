@@ -380,6 +380,17 @@ def classify_pair(
             _abs_at(left, trip_ms / 1000.0 if trip_ms is not None else None),
             _abs_at(right, reclose.get("time")),
         )
+        dead_time_source = "clearing_to_return_estimate"
+        left_sequence = left_window.get("sequence") or {}
+        right_sequence = _window(right).get("sequence") or {}
+        pole_dead = [at for at in left_sequence.get("pole_dead_on_ms", [])
+                     if at >= (left_window.get("inception_time_ms") or 0)]
+        command = next((attempt["command_ms"] for attempt in right_sequence.get("reclose_attempts", [])
+                        if attempt.get("command_ms") is not None), None)
+        if pole_dead and command is not None:
+            dead_time_s = _seconds_between(_abs_at(left, min(pole_dead) / 1000),
+                                           _abs_at(right, command / 1000))
+            dead_time_source = "pole_dead_to_ar_close"
         capture_evidence = [{
             "type": "RIGHT_RECORD_STARTS_IN_DEAD_TIME",
             "description": "The right record starts with the breaker open and captures its reclose; the fault itself is in the left record.",
@@ -392,8 +403,10 @@ def classify_pair(
             return _build(new_id_fn, incident_id, left, right, "RECLOSE_SEQUENCE", 0.5, evidence_for, evidence_against, assumptions, warnings, metrics)
         if dead_time_s is not None and 0.0 < dead_time_s <= MAX_RECLOSE_DEAD_TIME_S:
             metrics["dead_time_s"] = round(dead_time_s, 3)
+            metrics["dead_time_source"] = dead_time_source
             evidence_for.extend(capture_evidence)
-            evidence_for.append({"type": "DEAD_TIME_S", "value": round(dead_time_s, 3)})
+            evidence_for.append({"type": "DEAD_TIME_S" if dead_time_source == "pole_dead_to_ar_close" else "CLEARING_TO_RETURN_ESTIMATE_S",
+                                 "value": round(dead_time_s, 3)})
             confidence = 0.85
             if dead_time_s > AUTO_RECLOSE_DEAD_TIME_MAX_S:
                 assumptions.append(
@@ -404,12 +417,12 @@ def classify_pair(
             return _build(new_id_fn, incident_id, left, right, "RECLOSE_SEQUENCE", confidence, evidence_for, evidence_against, assumptions, warnings, metrics)
         # Implausible dead time (negative / too long): let the rules below decide.
 
-    # --- Fault after a successful reclose (left captured the reclose, either
+    # --- Fault after an observed reclose (left captured the reclose, either
     # inside its own fault record or as a dead-time record).
     left_reclose = _reclose_events(left)
     if (
         left_reclose
-        and left_reclose[-1].get("success") is True
+        and left_reclose[-1].get("success") is not False
         and _has_fault_inception(right)
         and not _is_reclose_capture(right)
     ):
@@ -430,8 +443,8 @@ def classify_pair(
         if since_reclose_s is not None and RECLOSE_ONTO_FAULT_MAX_S < since_reclose_s <= REFAULT_AFTER_RECLOSE_MAX_S:
             metrics["seconds_after_reclose"] = round(since_reclose_s, 3)
             evidence_for.append({
-                "type": "NEW_FAULT_AFTER_SUCCESSFUL_RECLOSE", "value": round(since_reclose_s, 3),
-                "description": f"The line faulted again {since_reclose_s:.1f} s after a successful reclose — the reclose did not hold.",
+                "type": "NEW_FAULT_AFTER_RECLOSE", "value": round(since_reclose_s, 3),
+                "description": f"The line faulted again {since_reclose_s:.1f} s after observed re-energization.",
             })
             reference_phases = left_phases or (_phases(prior_fault) if prior_fault is not None else set())
             if reference_phases and right_phases:

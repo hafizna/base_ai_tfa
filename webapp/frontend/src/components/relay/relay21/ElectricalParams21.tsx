@@ -10,13 +10,13 @@ interface Props {
 
 type Params = Awaited<ReturnType<typeof fetchElectricalParams21>>;
 
-function Param({ label, value, unit, highlight }: { label: string; value?: number | null; unit: string; highlight?: boolean }) {
+function Param({ label, value, unit, highlight, precision }: { label: string; value?: number | null; unit: string; highlight?: boolean; precision?: number }) {
   if (value === undefined || value === null) return null;
   return (
     <div className={`${styles.paramTile} ${highlight ? styles.paramTileHot : ""}`}>
       <span>{label}</span>
       <strong>
-        {value.toFixed(value < 10 ? 2 : 1)}
+        {value.toFixed(precision ?? (value < 10 ? 2 : 1))}
         <small>{unit}</small>
       </strong>
     </div>
@@ -48,12 +48,12 @@ export default function ElectricalParams21({ analysisId, dataRevision = 0 }: Pro
   const hasAnyPhase = params && (params.i_peak_ia_a !== undefined || params.i_peak_ib_a !== undefined || params.i_peak_ic_a !== undefined);
   const hasSeq = params && (params.i_pos_seq_a !== undefined || params.i_neg_seq_a !== undefined || params.i_zero_seq_a !== undefined);
   const hasImpedance = params && (
-    params.z_at_inception_ohm !== undefined ||
+    params.z_stable_ohm !== undefined ||
     params.z_min_ohm !== undefined ||
     params.r_at_fault_ohm !== undefined ||
     params.z_angle_deg !== undefined
   );
-  const zMin = params?.z_min_ohm ?? params?.z_at_inception_ohm;
+  const zMin = params?.z_min_ohm ?? params?.z_stable_ohm;
   const peakValues = [params?.i_peak_ia_a, params?.i_peak_ib_a, params?.i_peak_ic_a]
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
   const maxPeakCurrent = peakValues.length ? Math.max(...peakValues.map((value) => Math.abs(value))) : 0;
@@ -109,7 +109,7 @@ export default function ElectricalParams21({ analysisId, dataRevision = 0 }: Pro
 
           {hasImpedance && (
             <Section title="Impedansi Semu Fasa Terpilih">
-              <Param label={`|Z_${params.reference_phase ?? "?"}| semu saat Inception`} value={params.z_at_inception_ohm} unit="ohm" highlight />
+              <Param label={`|Z_${params.reference_phase ?? "?"}| semu pada siklus stabil`} value={params.z_stable_ohm} unit="ohm" highlight />
               <Param label="|Z| minimum" value={zMin} unit="ohm" highlight />
               <Param label="R (resistif)" value={params.r_at_fault_ohm} unit="ohm" />
               <Param label="X (reaktif)" value={params.x_at_fault_ohm} unit="ohm" />
@@ -119,11 +119,24 @@ export default function ElectricalParams21({ analysisId, dataRevision = 0 }: Pro
             </Section>
           )}
 
-          {params.ar_dead_time_ms !== undefined && (
-            <Section title="Auto-Reclose">
-              <Param label="Dead Time AR" value={params.ar_dead_time_ms} unit="ms" />
+          {params.episodes?.map((episode) => (
+            <Section key={episode.episode_index} title={`Episode ${episode.episode_index + 1}`}>
+              {Object.entries(episode.phases).map(([phase, metrics]) => (
+                <div key={phase}>
+                  <Param label={`I puncak fasa ${phase}`} value={metrics.i_peak_a} unit="A" />
+                  <Param label={`V sag fasa ${phase}`} value={metrics.v_sag_pct} unit="%" precision={1} />
+                  <Param label={`|Z| semu fasa ${phase}`} value={metrics.z_stable_ohm} unit="ohm" />
+                </div>
+              ))}
             </Section>
-          )}
+          ))}
+          {params.reclose_attempts?.map((attempt, index) => (
+            <Section key={index} title={`A/R ${index + 1}`}>
+              <p>{{ successful: "Berhasil", failed: "Gagal", unknown: "Belum terverifikasi" }[attempt.outcome]}</p>
+              <Param label="Dead time hingga perintah A/R Close" value={attempt.dead_time_ms} unit="ms" precision={2} />
+              {attempt.lockout_ms !== null && <p>Lockout terkonfirmasi.</p>}
+            </Section>
+          ))}
 
           {!hasAnyPhase && !hasSeq && !hasImpedance && (
             <p className={styles.emptyText}>Tidak ada parameter tambahan yang dapat dihitung dari rekaman ini.</p>

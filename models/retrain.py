@@ -20,8 +20,7 @@ from sklearn.metrics import classification_report, f1_score
 from sklearn.model_selection import StratifiedGroupKFold
 
 from models.feature_schema import FEATURE_COLS, FEATURE_VERSION, build_feature_frame
-from models.rules import apply_rules
-from models.train import ALL_CLASSES, build_class_weight
+from models.train import ALL_CLASSES, build_class_weight, is_tier1_handled
 
 
 def file_sha(path):
@@ -46,7 +45,7 @@ def eligible_rows(rows):
             if r["label"] in ALL_CLASSES
             and str(r.get("scaling_ok")).lower() == "true"
             and str(r.get("duration_ok")).lower() == "true"
-            and apply_rules(normalized_row(r)) is None]
+            and not is_tier1_handled(normalized_row(r))]
 
 
 def promotion_decision(candidate_score, baseline_score, candidate_per_class, baseline_per_class, *, max_regression=0.05):
