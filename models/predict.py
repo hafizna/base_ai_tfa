@@ -24,6 +24,7 @@ Usage
     print(result)
 """
 
+import numbers
 import sys
 import pickle
 import re
@@ -1301,6 +1302,13 @@ def extract_soe_from_file(cfg_path: str) -> list:
         return []
 
 
+def _fmt_num(value, spec: str, suffix: str = "") -> str:
+    """Format a numeric feature, or "-" when the feature is missing or not numeric."""
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        return f"{float(value):{spec}}{suffix}"
+    return "-"
+
+
 def _print_result(result: ClassificationResult, cfg_path: str):
     print(f"\n{'='*60}")
     print(f"  File    : {Path(cfg_path).name}")
@@ -1315,11 +1323,11 @@ def _print_result(result: ClassificationResult, cfg_path: str):
     print(f"  Zone         : {feats.get('zone_operated', '-')}")
     print(f"  Trip type    : {feats.get('trip_type', '-')}")
     print(f"  Phases       : {feats.get('faulted_phases', '-')}")
-    print(f"  Duration     : {feats.get('fault_duration_ms', 0):.0f} ms")
+    print(f"  Duration     : {_fmt_num(feats.get('fault_duration_ms'), '.0f', ' ms')}")
     print(f"  fault_count  : {feats.get('fault_count', '-')}")
-    print(f"  peak_I       : {feats.get('peak_fault_current_a', 0):.0f} A")
-    print(f"  i0/i1        : {feats.get('i0_i1_ratio', 0):.3f}")
-    print(f"  voltage sag  : {feats.get('voltage_sag_depth_pu', 0):.3f} pu")
+    print(f"  peak_I       : {_fmt_num(feats.get('peak_fault_current_a'), '.0f', ' A')}")
+    print(f"  i0/i1        : {_fmt_num(feats.get('i0_i1_ratio'), '.3f')}")
+    print(f"  voltage sag  : {_fmt_num(feats.get('voltage_sag_depth_pu'), '.3f', ' pu')}")
     print(f"  Reclose ok   : {feats.get('reclose_successful', '-')}")
     print()
 
