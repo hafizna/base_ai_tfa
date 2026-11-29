@@ -220,7 +220,9 @@ def build_record_analysis(analysis_id: str, payload: dict) -> RecordAnalysis:
 
     observed_facts: dict[str, Any] = {
         "faulted_phases": event_window.faulted_phases if event_window else [],
-        "reclose_attempted": bool(event_window.reclose_events) if event_window else False,
+        "reclose_attempted": bool(event_window and (
+            event_window.reclose_events or (event_window.sequence or {}).get("reclose_attempts")
+        )),
         "reclose_events": event_window.reclose_events if event_window else [],
         "sequence": event_window.sequence if event_window else {},
     }
@@ -281,7 +283,7 @@ def build_record_analysis(analysis_id: str, payload: dict) -> RecordAnalysis:
     # Measured facts on the analysed line, for the incident story, and the
     # reasoning chain drawn from them (one place for every per-fault conclusion).
     measurements = electrical_measurements(line_payload, event_window)
-    analog_trace = _analog_trace(line_payload)
+    analog_trace = event_window._analog_trace.to_dict() if event_window._analog_trace else _analog_trace(line_payload)
     reasoning = build_reasoning(
         line_payload, event_window, analog_trace, measurements,
         event_class=protection_interpretation.get("event_class"),

@@ -387,7 +387,7 @@ def trace_payload(payload: dict) -> Optional[AnalogTrace]:
     # --- disturbances: a voltage sagging while its current flows --------------------------------
     def disturbed(k: int) -> bool:
         if v_cls:
-            return any(v_cls[p][k] == "sag" and i_cls.get(p, ["load"] * steps)[k] != "none" for p in v_cls)
+            return any(v_cls[p][k] in {"sag", "dead"} and i_cls.get(p, ["none"] * steps)[k] != "none" for p in v_cls)
         return any(i_cls[p][k] == "high" for p in i_cls)  # current-only record
 
     dist_runs = [(a, b) for a, b in _runs([disturbed(k) for k in range(steps)]) if (b - a + 1) >= min_span]
@@ -462,7 +462,8 @@ def trace_payload(payload: dict) -> Optional[AnalogTrace]:
         if ceased:
             fault_end_k = max(k0, int(np.searchsorted(t_ms, min(ceased.values()))) - 1)
         high_phases = sorted(p for p in i_cls if any(i_cls[p][k] == "high" for k in range(k0, fault_end_k + 1)))
-        sag_phases = sorted(p for p in v_cls if any(v_cls[p][k] == "sag" for k in range(k0, fault_end_k + 1)))
+        sag_phases = sorted(p for p in v_cls if any(v_cls[p][k] in {"sag", "dead"}
+                            and i_cls.get(p, ["none"] * steps)[k] != "none" for k in range(k0, fault_end_k + 1)))
         involved = sorted(set(high_phases) | set(sag_phases))
 
         after_return = [r for r in all_returns if r <= onset_ms + 0.5 * cycle_ms]

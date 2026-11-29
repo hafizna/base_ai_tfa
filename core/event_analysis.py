@@ -25,7 +25,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .fault_detector import FaultEvent, detect_fault
-from .fault_detector import _normalize_fault_phase_list  # reuse phase ordering
+from .fault_detector import _breaker_position_reclose, _normalize_fault_phase_list
 
 
 @dataclass
@@ -46,6 +46,7 @@ class EventWindow:
     fault_episodes: list[dict] = field(default_factory=list)
     sequence: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    _analog_trace: Any = field(default=None, repr=False, compare=False)
 
     @property
     def timing_source(self) -> str:
@@ -202,6 +203,7 @@ def build_event_window(payload: dict) -> EventWindow:
     if fault.duration_ms == 0.0 and fault.clearing_idx is None:
         warnings.append("Fault clearing evidence not available - duration left unset rather than guessed")
 
+    contact_events = _breaker_position_reclose(shim, int(fault.inception_idx or 0), [])
     result = EventWindow(
         record_start_ms=record_start_ms,
         trigger_time_ms=trigger_time_ms if trigger_time_ms else None,
@@ -213,7 +215,7 @@ def build_event_window(payload: dict) -> EventWindow:
         method=fault.detection_method,
         confidence=float(fault.confidence),
         faulted_phases=_normalize_fault_phase_list(fault.faulted_phases),
-        reclose_events=list(fault.reclose_events or []),
+        reclose_events=contact_events or list(fault.reclose_events or []),
         warnings=warnings,
     )
     if result.method != "dead_time_recording" and result.inception_time_ms is not None:
@@ -223,30 +225,55 @@ def build_event_window(payload: dict) -> EventWindow:
             "faulted_phases": result.faulted_phases, "detection_method": result.method,
             "confidence": result.confidence, "reclose_events": result.reclose_events,
         })
-        # Reuse the same waveform segmentation consumed by incident analysis.
-        # Only inspect a later fault after a verified failed reclose, never a
-        # normal load return/inrush or an unverified waveform-only reclose.
-        closes = [e["time"] * 1000 for e in result.reclose_events
-                  if e.get("success") is False and not (e.get("cb_open_verified") is False)]
-        if closes:
-            from .analog_trace import trace_payload
-            from .line_selection import scope_payload
-            trace = trace_payload(scope_payload(payload))
-            if trace:
-                for d in trace.summary.get("disturbances", []):
-                    start = d["start_ms"]
-                    if (d["kind"] != "fault" or d.get("clearing_ms") is None
-                            or start <= (result.clearing_time_ms or result.inception_time_ms)
-                            or not any(close - 2 * trace.cycle_ms <= start <= close + 1000 for close in closes)):
-                        continue
-                    result.fault_episodes.append({
-                        "episode_index": len(result.fault_episodes), "inception_time_ms": start,
-                        "clearing_time_ms": d["clearing_ms"],
-                        "fault_duration_ms": d["clearing_ms"] - start,
-                        "faulted_phases": d.get("sagged_phases") or d.get("high_current_phases") or [],
-                        "detection_method": "waveform_after_reclose", "confidence": 0.8,
-                        "reclose_events": [], "after_reclose": True,
-                    })
+    _append_recurrent_episodes(payload, result, time)
     from .record_sequence import record_sequence
     result.sequence = record_sequence(payload, result)
+    for event in result.reclose_events:
+        at = float(event["time"]) * 1000
+        attempt = next((a for a in result.sequence["reclose_attempts"]
+                        if at in (a["command_ms"], a["contact_close_ms"], a["observed_return_ms"], a["lockout_ms"])), None)
+        event["success"] = {"successful": True, "failed": False}.get(attempt["outcome"]) if attempt else None
+        event["dead_time_ms"] = attempt["dead_time_ms"] if attempt else None
     return result
+
+
+def _append_recurrent_episodes(payload: dict, result: EventWindow, time: np.ndarray):
+    from .status_signals import is_protection_operate
+    from .analog_trace import trace_payload
+    from .line_selection import scope_payload
+
+    closes = [e["time"] * 1000 for e in result.reclose_events
+              if e.get("time") is not None and e.get("cb_open_verified") is not False]
+    cutoff = (result.clearing_time_ms or result.inception_time_ms or result.record_start_ms) + 20
+    trip_times = sorted({float(time[idx]) * 1000 for ch in payload.get("status_channels", [])
+        if is_protection_operate(str(ch.get("name", "")))
+        for idx in np.flatnonzero(np.diff(np.asarray(ch.get("samples", []), dtype=int)) > 0) + 1
+        if idx < len(time) and float(time[idx]) * 1000 > cutoff})
+    if not closes and not trip_times:
+        return
+    trace = trace_payload(scope_payload(payload))
+    result._analog_trace = trace
+    if not trace:
+        return
+    partial_start = result.method == "dead_time_recording"
+    if partial_start and trace.summary.get("starts_dead"):
+        return  # no healthy waveform reference: never invent inception at t=0
+    for disturbance in trace.summary.get("disturbances", []):
+        start, end = disturbance["start_ms"], disturbance.get("clearing_ms")
+        last_end = (result.fault_episodes[-1].get("clearing_time_ms") or result.inception_time_ms) if result.fault_episodes else result.record_start_ms + 2 * trace.cycle_ms
+        if disturbance["kind"] != "fault" or end is None or start <= last_end:
+            continue
+        after_close = any(close - 2 * trace.cycle_ms <= start <= close + 1000 for close in closes)
+        trip_correlated = any(start - trace.cycle_ms <= at <= end + trace.cycle_ms for at in trip_times)
+        if not trip_correlated and not after_close:
+            continue
+        if partial_start and not trip_correlated:
+            continue  # a partial-dead-time record can also contain normal energization
+        result.fault_episodes.append({"episode_index": len(result.fault_episodes), "inception_time_ms": start,
+            "clearing_time_ms": end, "fault_duration_ms": end - start,
+            "faulted_phases": disturbance.get("sagged_phases") or disturbance.get("high_current_phases") or [],
+            "detection_method": "waveform_after_reclose" if after_close else "waveform_recurrent_fault",
+            "confidence": .8, "trip_correlated": trip_correlated,
+            "before_reclose": bool(closes and start < min(closes) - 2 * trace.cycle_ms),
+            "reclose_events": [], "after_reclose": after_close,
+            "partial_dead_time_capture": partial_start})

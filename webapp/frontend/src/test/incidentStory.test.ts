@@ -165,7 +165,7 @@ describe("incident story — Bringin with the Mojosongo end attached", () => {
     ]);
     expect(story.cause.headline).toBe(bringinStory().cause.headline);
     expect(story.checklist.find((c) => c.id === "two-ended")?.detail).toBe(
-      "Rekaman GI lawan sudah dilampirkan — hitung lokasi gangguan.",
+      "Verifikasi pasangan rekaman per episode dan parameter penghantar sebelum menghitung jarak dari dua ujung.",
     );
   });
 });
@@ -210,5 +210,31 @@ describe("isReconstructionStale", () => {
     expect(isReconstructionStale({ ...bringin.incident, records: [...bringin.incident.records, extra] }, bringin.reconstruction)).toBe(true);
     expect(isReconstructionStale(bringin.incident, null)).toBe(true);
     expect(isReconstructionStale({ ...bringin.incident, records: [] }, null)).toBe(false);
+  });
+});
+
+describe("episode context routing", () => {
+  it("does not infer a physical location from asset metadata alone", () => {
+    const incident = structuredClone(bringin.incident);
+    incident.asset_type = "TRANSFORMER";
+    incident.records.forEach((r) => { r.protection_type = "50/51"; });
+    const story = buildIncidentStory(incident, bringin.reconstruction);
+    expect(story.contexts.every((c) => c.kind === "unknown")).toBe(true);
+    expect(story.checklist.some((c) => c.id === "two-ended")).toBe(false);
+  });
+  it("flags conflicting line responses and transformer metadata", () => {
+    const incident = structuredClone(bringin.incident);
+    incident.asset_type = "TRANSFORMER";
+    const story = buildIncidentStory(incident, bringin.reconstruction);
+    expect(story.contexts.some((c) => c.kind === "conflict")).toBe(true);
+    expect(story.checklist.some((c) => c.id === "two-ended")).toBe(false);
+  });
+  it("routes transformer protection separately and ignores excluded records", () => {
+    const incident = structuredClone(bringin.incident);
+    incident.asset_type = "TRANSFORMER";
+    incident.records.forEach((r) => { r.protection_type = "87T"; });
+    expect(buildIncidentStory(incident, bringin.reconstruction).contexts.some((c) => c.kind === "station")).toBe(true);
+    incident.records.forEach((r) => { r.inclusion_status = "EXCLUDED"; });
+    expect(buildIncidentStory(incident, bringin.reconstruction).contexts.every((c) => c.kind === "unknown")).toBe(true);
   });
 });

@@ -25,4 +25,15 @@ describe("single-record context", () => {
     rerender(<RecordContextPanel analysisId="rawalo" dataRevision={1} />);
     await waitFor(() => expect(fetchCanonicalAnalysis).toHaveBeenCalledWith("rawalo", 1));
   });
+
+  it("distinguishes voltage recovery from later load-current return", async () => {
+    vi.mocked(fetchCanonicalAnalysis).mockResolvedValue({
+      event_window: { sequence: { electrical_recovery: {
+        voltage_recovered_ms: { A: 1788.5 }, load_current_return_ms: { A: 3914.8 },
+        current_absence_is_breaker_open: false } } }, fault_episodes: [],
+    } as unknown as CanonicalRecordAnalysis);
+    render(<RecordContextPanel analysisId="voltage-before-current" />);
+    expect(await screen.findByText(/tegangan pulih sekitar 1788.5 ms/)).toBeInTheDocument();
+    expect(screen.getByText(/arus nol saja tidak membuktikan PMT terbuka/)).toBeInTheDocument();
+  });
 });

@@ -11,7 +11,7 @@ Layout (relay 21 — Distance):
     Analisis AI (cause ranking + evidence)
     Parameter Elektrikal (table)
     Sequence of Events (table)
-    Analog Time Diagram (report-native composite, ABB-style stacked strips)
+    Diagram Waveform (report-native composite, ABB-style stacked strips)
     Optional Binary Time Diagram (ABB-style compact timing)
     Visualisasi locus last (charts from frontend)
     Footer (analysis ID + page N of M)
@@ -42,6 +42,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import (
     BaseDocTemplate,
+    CondPageBreak,
     Frame,
     Image,
     KeepTogether,
@@ -201,9 +202,9 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         "conclusion_head",
         parent=base["Normal"],
         fontName="Helvetica-Bold",
-        fontSize=13,
+        fontSize=19,
         textColor=BRAND_NAVY,
-        leading=16,
+        leading=23,
         spaceAfter=4,
     )
     styles["conclusion_body"] = ParagraphStyle(
@@ -213,6 +214,29 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         fontSize=9.5,
         textColor=BRAND_NAVY,
         leading=13,
+    )
+    styles["row_label"] = ParagraphStyle(
+        "row_label",
+        parent=base["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=6.5,
+        textColor=BRAND_MUTED,
+        leading=12,
+    )
+    styles["row_head"] = ParagraphStyle(
+        "row_head",
+        parent=styles["body"],
+        fontName="Helvetica-Bold",
+    )
+    styles["row_detail"] = ParagraphStyle(
+        "row_detail",
+        parent=styles["body_muted"],
+        leading=11,
+    )
+    styles["figure_head"] = ParagraphStyle(
+        "figure_head",
+        parent=styles["body"],
+        fontName="Helvetica-Bold",
     )
     return styles
 
@@ -265,6 +289,18 @@ RELAY_LABELS = {
 # ---------------------------------------------------------------------------
 # Header / footer painter (drawn on every page via PageTemplate)
 # ---------------------------------------------------------------------------
+
+def _fit_text(canvas: Canvas, text: str, font: str, size: float, min_size: float, width: float) -> tuple[str, float]:
+    """``text`` at the largest size down to ``min_size`` that fits ``width``,
+    cut with an ellipsis when even ``min_size`` is too wide."""
+    while size > min_size and canvas.stringWidth(text, font, size) > width:
+        size -= 0.5
+    if canvas.stringWidth(text, font, size) > width:
+        while text and canvas.stringWidth(text + "…", font, size) > width:
+            text = text[:-1]
+        text = text.rstrip() + "…"
+    return text, size
+
 
 class _HeaderFooter:
     """The header and footer every report shares. A report from another
@@ -327,13 +363,23 @@ class _HeaderFooter:
         canvas.setFont("Helvetica-Bold", 7.5)
         canvas.drawString(text_left, header_top - 3.5 * mm, self.kicker)
 
+        # The title lines end before the right meta block: a long COMTRADE
+        # station name is set smaller, then cut, rather than run under the ID.
+        meta_w = max(
+            canvas.stringWidth(self.analysis_id, "Helvetica", 8),
+            canvas.stringWidth(self.timestamp, "Helvetica", 8),
+        )
+        text_w = PAGE_W - MARGIN - meta_w - 6 * mm - text_left
+
         canvas.setFillColor(BRAND_NAVY)
-        canvas.setFont("Helvetica-Bold", 12)
-        canvas.drawString(text_left, header_top - 8 * mm, self.station)
+        station, size = _fit_text(canvas, self.station, "Helvetica-Bold", 12, 9, text_w)
+        canvas.setFont("Helvetica-Bold", size)
+        canvas.drawString(text_left, header_top - 8 * mm, station)
 
         canvas.setFillColor(BRAND_SLATE)
-        canvas.setFont("Helvetica", 8.5)
-        canvas.drawString(text_left, header_top - 12 * mm, f"{self.relay_label}  |  {self.device}")
+        line, size = _fit_text(canvas, f"{self.relay_label}  |  {self.device}", "Helvetica", 8.5, 7, text_w)
+        canvas.setFont("Helvetica", size)
+        canvas.drawString(text_left, header_top - 12 * mm, line)
 
         # Right meta block (analysis ID + timestamp)
         canvas.setFillColor(BRAND_MUTED)
@@ -377,159 +423,211 @@ class _HeaderFooter:
 
 
 # ---------------------------------------------------------------------------
+# Protection sequence and waveform measurements.
+# ---------------------------------------------------------------------------
+
+_PLN_PHASE = {"A": "R", "B": "S", "C": "T"}
+_CAUSE_LABELS = {
+    "PETIR": "Petir", "BENDA_ASING": "Benda asing", "LAYANG": "Layang-layang",
+    "POHON": "Vegetasi", "HEWAN": "Kontak hewan", "PERALATAN": "Peralatan",
+    "KONDUKTOR": "Konduktor",
+}
+
+
+def _current_text(value: float, unit: str) -> str:
+    if unit.strip().upper() == "A" and abs(value) >= 1000:
+        return f"{value / 1000:.1f} kA"
+    return f"{value:.1f} {unit}".strip()
+
+
+def _build_context_section(styles: dict, context, kicker: str) -> list:
+    window = context.event_window
+    sequence = window.sequence if window else {}
+    inception = window.inception_time_ms if window else None
+    episodes = context.fault_episodes
+    attempts = sequence.get("reclose_attempts") or []
+    if not episodes and not attempts:
+        return []
+    rows = []
+    for episode in episodes:
+        details = []
+        start = episode.get("inception_time_ms")
+        stop = episode.get("clearing_time_ms")
+        duration = episode.get("fault_duration_ms")
+        if start is not None and stop is not None and inception is not None:
+            details.append(f"Arus gangguan tercatat dari {start - inception:+.1f} hingga {stop - inception:+.1f} ms.")
+        if duration is not None:
+            details.append(f"Durasi {duration:.1f} ms.")
+        heading = f"Episode {episode['episode_index'] + 1}"
+        if episode.get("after_reclose"):
+            heading += ", setelah reclose"
+        rows.append(("Episode gangguan", [heading], details))
+
+    for signature in context.episode_signatures.get("episodes") or []:
+        measurements = []
+        for channel in signature.get("channels", []):
+            phase = channel.get("phase")
+            if channel["measurement"] != "current" or phase not in signature.get("faulted_phases", []):
+                continue
+            unit = channel.get("unit") or ""
+            measurements.append(
+                f"Fasa {_PLN_PHASE.get(phase, phase)}, {_current_text(channel['peak_abs'], unit)} puncak"
+                f", {_current_text(channel['rms'], unit)} RMS"
+            )
+        if measurements:
+            rows.append(("Arus gangguan", [f"Episode {signature['episode_index'] + 1}"], measurements))
+
+    for attempt in attempts:
+        status = {"failed": "Gagal reclose", "successful": "Berhasil reclose"}.get(
+            attempt["outcome"], "Hasil reclose belum terverifikasi")
+        details = []
+        if inception is not None:
+            for field, label in (("pole_dead_ms", "Pole Dead ON"), ("command_ms", "Perintah A/R Close"),
+                                 ("contact_close_ms", "CB menutup"), ("failure_ms", "Kegagalan reclose terdeteksi"),
+                                 ("all_pole_dead_ms", "All Pole Dead ON"), ("lockout_ms", "A/R lockout")):
+                at = attempt.get(field)
+                if at is not None:
+                    details.append(f"{label} pada {at - inception:+.1f} ms.")
+        if attempt.get("dead_time_ms") is not None:
+            details.append(f"Dead time hingga A/R Close {attempt['dead_time_ms']:.2f} ms.")
+        rows.append(("Auto-reclose", [status], details))
+
+    label_w = 34 * mm
+    table = Table(
+        [
+            [
+                Paragraph(xml_escape(label.upper()), styles["row_label"]),
+                [Paragraph(xml_escape(text), styles["row_head"]) for text in findings]
+                + [Paragraph(xml_escape(text), styles["row_detail"]) for text in evidence],
+            ]
+            for label, findings, evidence in rows
+        ],
+        colWidths=[label_w, PAGE_W - 2 * MARGIN - label_w],
+        hAlign="LEFT",
+    )
+    table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        # The smaller label sits on the same baseline as the finding beside it.
+        ("TOPPADDING", (0, 0), (0, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("BACKGROUND", (0, 0), (0, -1), BRAND_BG_SOFT),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.25, BRAND_BORDER),
+        ("BOX", (0, 0), (-1, -1), 0.4, BRAND_BORDER),
+    ]))
+    return [KeepTogether(_section_header(styles, kicker, "Urutan Proteksi") + [table])]
+
+
+# ---------------------------------------------------------------------------
 # Conclusion (KONKLUSI) callout — the headline summary at the top
 # ---------------------------------------------------------------------------
 
-def _build_conclusion(
-    styles: dict,
-    fault_class: dict,
-    ai_analysis: Optional[dict],
-    elec: dict,
-) -> Table:
-    no_fault = bool(ai_analysis.get("no_fault")) if ai_analysis else False
+def _build_conclusion(styles: dict, fault_class: dict, ai_analysis: Optional[dict], elec: dict, event_window) -> Table:
+    """Lead with the protection finding and the evidence that changes the conclusion."""
+    ai = ai_analysis or {}
+    fault_code = fault_class.get("fault_code")
+    no_fault = bool(ai.get("no_fault") or fault_class.get("no_fault") or fault_code == "NONE")
+    attempts = elec.get("reclose_attempts") or []
+    outcome = fault_class.get("ar_status")
+    zone = str(fault_class.get("zone") or "")
+    zone_label = f"Zone {zone[1:]}" if zone.startswith("Z") and zone[1:].isdigit() else zone
+    phases = ", ".join({"A": "R", "B": "S", "C": "T"}.get(p, p) for p in fault_class.get("phases") or [])
+    fault_name = {
+        "SLG": "Gangguan satu fasa ke tanah",
+        "DLG": "Gangguan dua fasa ke tanah",
+        "LL": "Gangguan antarfasa",
+        "3Ph": "Gangguan tiga fasa",
+        "SL": "Gangguan satu fasa",
+    }.get(fault_code, "Gangguan terdeteksi")
+    fault_label = f"{fault_name} pada fasa {phases}" if phases else fault_name
+    if ai.get("record_kind") == "reclose_capture" or (event_window and event_window.method == "dead_time_recording"):
+        headline = "Rekaman reclose"
+        finding = "Rekaman dimulai saat CB masih dalam dead time."
+    elif no_fault:
+        headline = "Gangguan tidak terdeteksi"
+        finding = ""
+    else:
+        headline = {
+            "failed": "Gagal reclose",
+            "successful": "Berhasil reclose",
+        }.get(outcome, "Hasil reclose belum terverifikasi" if attempts else fault_label)
+        trip = {"single_pole": "single-pole trip", "three_pole": "three-pole trip"}.get(fault_class.get("trip_type"))
+        protection = f"{zone_label} memicu {trip}" if zone_label and trip else zone_label or (trip or "").capitalize()
+        finding = f"{fault_label}. {protection}." if protection else f"{fault_label}."
+        if headline == fault_label:
+            finding = f"{protection}." if protection else ""
+    rows = [Paragraph("KESIMPULAN PROTEKSI", styles["conclusion_kicker"]),
+            Paragraph(xml_escape(headline), styles["conclusion_head"])]
+    if finding:
+        rows.append(Paragraph(xml_escape(finding), styles["conclusion_body"]))
 
-    fault_code = "TIDAK ADA GANGGUAN" if no_fault else fault_class.get("fault_code", "—")
-    phases_label = "—" if no_fault else fault_class.get("phases_label", "—")
-    zone = "—" if no_fault else (fault_class.get("zone") or "—")
-    trip_type = "—" if no_fault else (fault_class.get("trip_type") or "—")
-    fault_ms = 0.0 if no_fault else fault_class.get("fault_ms", 0.0)
-    ar_status = None if no_fault else fault_class.get("ar_status")
-    ar_label = {
-        "successful": "A/R BERHASIL",
-        "failed": "A/R GAGAL",
-        None: "A/R N/A",
-    }.get(ar_status, "—")
+    attempt = next((item for item in attempts if item.get("outcome") == "failed"), attempts[0] if attempts else {})
+    closed = attempt.get("contact_close_ms")
+    failed = attempt.get("failure_ms")
+    sotf_trips = (event_window.sequence or {}).get("sotf_trips", []) if event_window else []
+    if outcome == "failed" and closed is not None and failed is not None and failed >= closed:
+        operation = "SOTF/TOR trip" if any(trip["time_ms"] == failed for trip in sotf_trips) else "Kegagalan reclose terdeteksi"
+        evidence = f"{operation} {failed - closed:.1f} ms setelah CB menutup."
+        if attempt.get("all_pole_dead_ms") is not None:
+            evidence += " Ketiga pole CB terbuka."
+        rows.append(Paragraph(xml_escape(evidence), styles["conclusion_body"]))
+    elif outcome == "successful":
+        rows.append(Paragraph("CB tetap tertutup selama reclaim time yang dikonfigurasi.", styles["conclusion_body"]))
 
-    # Build narrative paragraph from AI analysis if available.
-    # Shape comes from AIFaultResult (schemas.py): cause_ranking, fault_type,
-    # overall_confidence, evidence. Legacy keys kept as fallback.
-    narrative_lines = []
-    if ai_analysis:
-        cause_label = None
-        cause_code = None
-        confidence = None
+    ranking = ai.get("cause_ranking") or []
+    if ranking and not no_fault:
+        top = ranking[0]
+        label = _CAUSE_LABELS.get(top.get("cause"), top.get("label") or top.get("cause") or "")
+        score = top.get("confidence")
+        score_kind = "skor aturan" if (ai.get("cause_assessment") or {}).get("confidence_kind") == "rule_heuristic" else "skor model"
+        cause = f"{label} ({score:.1%} {score_kind})." if isinstance(score, (int, float)) else f"{label}."
+        if top.get("cause") == "PETIR":
+            cause += " Perlu verifikasi dengan data LDS."
+        rows += [Spacer(1, 10), Paragraph("HIPOTESIS PENYEBAB", styles["conclusion_kicker"]),
+                 Paragraph(xml_escape(cause), styles["conclusion_body"])]
 
-        cause_ranking = ai_analysis.get("cause_ranking") or []
-        if isinstance(cause_ranking, list) and cause_ranking:
-            top = cause_ranking[0] or {}
-            cause_label = top.get("label") or top.get("cause")
-            cause_code = top.get("cause")
-            confidence = top.get("confidence")
-
-        # Legacy fallbacks
-        if cause_label is None:
-            cause_label = (
-                ai_analysis.get("predicted_cause")
-                or ai_analysis.get("cause")
-                or ai_analysis.get("fault_cause")
-            )
-        if confidence is None:
-            confidence = ai_analysis.get("overall_confidence") or ai_analysis.get("confidence")
-
-        if cause_label:
-            line = f"<b>Hipotesis penyebab (AI):</b> {cause_label}"
-            if cause_code and cause_code != cause_label:
-                line += f" <font color='#64748b'>[{cause_code}]</font>"
-            if isinstance(confidence, (int, float)):
-                pct = confidence * 100 if confidence <= 1 else confidence
-                line += f" <font color='#64748b'>(confidence {pct:.0f}%)</font>"
-            narrative_lines.append(line)
-
-        fault_type = ai_analysis.get("fault_type")
-        if isinstance(fault_type, str) and fault_type.strip():
-            ft_label = {
-                "transient": "Transient (sementara)",
-                "permanent": "Permanent (menetap)",
-            }.get(fault_type.lower(), fault_type)
-            context = ai_analysis.get("event_context") or {}
-            narrative_lines.append(f"<b>Pemulihan:</b> {context['summary']}" if context.get("summary") else f"<b>Jenis kejadian:</b> {ft_label}")
-
-        # Verdict-level evidence promoted to KONKLUSI summary
-        evidence = ai_analysis.get("evidence") or []
-        verdict_text = None
-        if isinstance(evidence, list):
-            for item in evidence:
-                if isinstance(item, dict) and item.get("severity") == "verdict":
-                    txt = (item.get("text") or "").strip()
-                    if txt:
-                        verdict_text = txt
-                        break
-        if verdict_text:
-            narrative_lines.append(verdict_text)
-        else:
-            reasoning = (
-                ai_analysis.get("reasoning")
-                or ai_analysis.get("explanation")
-                or ai_analysis.get("narrative")
-            )
-            if isinstance(reasoning, str) and reasoning.strip():
-                narrative_lines.append(reasoning.strip())
-
-    # Impedance at inception is only meaningful for an actual fault; on a
-    # no-fault record it is computed from load V/I and is misleading.
+    width = PAGE_W - 2 * MARGIN
+    cells = [rows]
+    widths = [width]
     if not no_fault:
-        z_inception = elec.get("z_at_inception_ohm")
-        z_angle = elec.get("z_angle_deg")
-        if z_inception is not None:
-            z_line = f"<b>Impedansi semu fasa {elec.get('reference_phase') or '?'} saat inception:</b> {z_inception:.2f} Ω"
-            if z_angle is not None:
-                z_line += f" ∠ {z_angle:.1f}°"
-            narrative_lines.append(z_line)
-
-    # Right-side chip column: vertical [label, value] pairs to fit the
-    # narrow ~77mm slot inside the conclusion box without clipping.
-    summary_chips = [
-        ("JENIS GANGGUAN", fault_code),
-        ("FASA", phases_label),
-        ("ZONE", str(zone)),
-        ("TRIP TYPE", str(trip_type)),
-        ("DURASI GANGGUAN", f"{fault_ms:.1f} ms"),
-        ("AUTORECLOSE", ar_label),
-    ]
-
-    chips_data = []
-    for label, val in summary_chips:
-        chips_data.append([
-            Paragraph(f"<font size=6.5 color='#64748b'><b>{label}</b></font>", styles["body"]),
-            Paragraph(f"<font size=9.5 color='#0f172a'><b>{val}</b></font>", styles["body"]),
-        ])
-
-    chips_table = Table(
-        chips_data,
-        colWidths=[30 * mm, 40 * mm],
-        hAlign="LEFT",
-    )
-    chips_table.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ("LINEBELOW", (0, 0), (-1, -2), 0.3, BRAND_BORDER),
-    ]))
-
-    narrative_cells = [
-        Paragraph("KONKLUSI", styles["conclusion_kicker"]),
-        Paragraph(f"{fault_code} — {phases_label}", styles["conclusion_head"]),
-    ]
-    for line in narrative_lines:
-        narrative_cells.append(Paragraph(line, styles["conclusion_body"]))
-        narrative_cells.append(Spacer(1, 2))
-
-    inner = Table(
-        [[narrative_cells, chips_table]],
-        colWidths=[(PAGE_W - 2 * MARGIN) * 0.55 - 4, (PAGE_W - 2 * MARGIN) * 0.45 - 4],
-    )
-    inner.setStyle(TableStyle([
+        duration = elec.get("fault_duration_ms")
+        dead_time = attempt.get("dead_time_ms")
+        trip = {"single_pole": "Single-pole", "three_pole": "Three-pole"}.get(fault_class.get("trip_type"))
+        metrics = [
+            ("Jenis gangguan", f"{fault_code} | Fasa {phases}" if phases else fault_name),
+            ("Zone", zone_label),
+            ("Jenis trip", trip),
+            ("Durasi gangguan", f"{duration:.1f} ms" if duration is not None else None),
+            ("Dead time", f"{dead_time:.2f} ms" if dead_time is not None else None),
+        ]
+        facts = [[Paragraph(xml_escape(label), styles["body_muted"]),
+                  Paragraph(f"<b>{xml_escape(value)}</b>", styles["body"])]
+                 for label, value in metrics if value]
+        if facts:
+            summary = Table(facts, colWidths=[36 * mm, 30 * mm], hAlign="LEFT")
+            summary.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("LINEBELOW", (0, 0), (-1, -2), 0.35, BRAND_BORDER),
+            ]))
+            cells.append(summary)
+            widths = [width - 77 * mm, 77 * mm]
+    table = Table([cells], colWidths=widths, hAlign="LEFT")
+    table.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 12),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 12),
-        ("TOPPADDING", (0, 0), (-1, -1), 10),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
-        ("BACKGROUND", (0, 0), (-1, -1), BRAND_BG_HIGHLIGHT),
-        ("BOX", (0, 0), (-1, -1), 0.6, BRAND_BLUE),
+        ("LEFTPADDING", (0, 0), (-1, -1), 15),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 15),
+        ("TOPPADDING", (0, 0), (-1, -1), 12),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+        ("BACKGROUND", (0, 0), (-1, -1), BRAND_BG_SOFT),
+        ("LINEBEFORE", (0, 0), (0, 0), 2.4, colors.HexColor("#B42318") if outcome == "failed" else BRAND_BLUE),
     ]))
-    return inner
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -645,9 +743,11 @@ def _build_generic_conclusion(styles: dict, payload: dict, relay_label: str, ai_
         narrative_cells.append(Paragraph(line, styles["conclusion_body"]))
         narrative_cells.append(Spacer(1, 2))
 
+    # Full width and left-aligned, the same edges as the tables above and below it.
     inner = Table(
         [[narrative_cells, chips_table]],
-        colWidths=[(PAGE_W - 2 * MARGIN) * 0.55 - 4, (PAGE_W - 2 * MARGIN) * 0.45 - 4],
+        colWidths=[(PAGE_W - 2 * MARGIN) * 0.55, (PAGE_W - 2 * MARGIN) * 0.45],
+        hAlign="LEFT",
     )
     inner.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -746,7 +846,7 @@ def _digital_segments(time_ms: np.ndarray, samples: list, start_ms: float, end_m
 
 
 # ---------------------------------------------------------------------------
-# Analog Time Diagram — ABB-style report-native composite (replaces the per
+# Diagram Waveform — ABB-style report-native composite (replaces the per
 # channel webapp waveform screenshots). All important analog channels are
 # stacked into one tightly packed image with local per-row scaling, units on
 # the left, channel labels on the right, a thin grid, and a red trigger line;
@@ -757,6 +857,10 @@ def _digital_segments(time_ms: np.ndarray, samples: list, start_ms: float, end_m
 # phase voltages and neutral voltage. Relay-specific extras are appended.
 ANALOG_DIAGRAM_ORDER = ("IA", "IB", "IC", "IN", "VA", "VB", "VC", "VN")
 MAX_DIAGRAM_CHANNELS = 14
+_WAVEFORM_TRACE = "#0369a1"
+_WAVEFORM_EVENTS = {"inception": ("#d40000", "-"), "reclose": ("#b45309", "--"),
+                    "sotf": ("#7c3aed", ":"), "trip": ("#555f6c", "--")}
+
 
 
 def _select_analog_diagram_channels(payload: dict, relay_type: str) -> list[dict]:
@@ -851,9 +955,11 @@ def _render_analog_time_diagram(payload: dict, channels: list[dict], center_ms: 
     rel_time = time_values - center_ms
     start_ms = max(float(rel_time[0]), -20.0)
     end_ms = min(float(rel_time[-1]), 200.0)
-    if event_window and len(event_window.fault_episodes) > 1:
-        last_end = max(e.get("clearing_time_ms") or e["inception_time_ms"] for e in event_window.fault_episodes)
-        end_ms = min(float(rel_time[-1]), max(200.0, last_end - center_ms + 60))
+    events = _waveform_events(payload, time_values, center_ms, event_window)
+    if event_window:
+        milestones = [at for at, _ in events]
+        milestones.extend(e.get("clearing_time_ms") or e["inception_time_ms"] for e in event_window.fault_episodes)
+        end_ms = min(float(rel_time[-1]), max(200., max(milestones) - center_ms + 60))
     if end_ms <= start_ms + 5:
         start_ms = float(rel_time[0])
         end_ms = float(rel_time[-1])
@@ -864,7 +970,6 @@ def _render_analog_time_diagram(payload: dict, channels: list[dict], center_ms: 
     fig = Figure(figsize=(7.6, fig_h), dpi=180)
     axes = fig.subplots(n, 1, squeeze=False)[:, 0]
 
-    trace_color = "#0f7b3f"
     for ax, channel in zip(axes, channels):
         samples = np.asarray(channel.get("samples") or [], dtype=float)
         m = min(samples.size, rel_time.size)
@@ -873,15 +978,8 @@ def _render_analog_time_diagram(payload: dict, channels: list[dict], center_ms: 
         window = (x >= start_ms) & (x <= end_ms)
         xw = x[window]
         yw = y[window]
-        ax.plot(xw, yw, color=trace_color, linewidth=0.6)
-        ax.axvline(0, color="#d40000", linewidth=0.8, zorder=3)
-        if event_window and len(event_window.fault_episodes) > 1:
-            for episode in event_window.fault_episodes[1:]:
-                ax.axvline(episode["inception_time_ms"] - center_ms, color="#d40000", linewidth=0.6)
-            for close in event_window.sequence.get("reclose_times_ms", []):
-                ax.axvline(close - center_ms, color="#2563eb", linewidth=0.6, linestyle="--")
-            for trip in event_window.sequence.get("sotf_trips", []):
-                ax.axvline(trip["time_ms"] - center_ms, color="#7c3aed", linewidth=0.6, linestyle=":")
+        ax.plot(xw, yw, color=_WAVEFORM_TRACE, linewidth=0.6)
+        _draw_waveform_events(ax, events, center_ms, start_ms, end_ms)
 
         peak = _nice_peak(float(np.max(np.abs(yw))) if yw.size else 1.0)
         ax.set_ylim(-peak, peak)
@@ -921,10 +1019,126 @@ def _render_analog_time_diagram(payload: dict, channels: list[dict], center_ms: 
     return buf.getvalue()
 
 
-def _build_analog_time_diagram_section(styles: dict, payload: dict, relay_type: str, event_window=None) -> list:
+def _waveform_events(payload, time_ms, center_ms, window):
+    from core.status_signals import is_protection_operate
+
+    episodes = window.fault_episodes if window else []
+    sequence = (window.sequence or {}) if window else {}
+    events = [(e["inception_time_ms"], "inception") for e in episodes]
+    if not events:
+        events.append((center_ms, "inception"))
+    attempts = sequence.get("reclose_attempts") or []
+    events.extend((a["contact_close_ms"], "reclose") for a in attempts if a.get("contact_close_ms") is not None)
+    events.extend((trip["time_ms"], "sotf") for trip in sequence.get("sotf_trips", []))
+    operates = []
+    for channel in payload.get("status_channels", []):
+        if is_protection_operate(str(channel.get("name") or "")):
+            states = np.asarray(channel.get("samples") or [])[:len(time_ms)] != 0
+            operates.extend(time_ms[np.flatnonzero(~states[:-1] & states[1:]) + 1])
+    specialized = {time for time, _ in events}
+    for episode in episodes:
+        start = episode["inception_time_ms"]
+        stop = episode.get("clearing_time_ms")
+        trip = min((at for at in operates if at >= start and (stop is None or at <= stop)), default=None)
+        if trip is not None and trip not in specialized:
+            events.append((trip, "trip"))
+    return events
+
+
+def _draw_waveform_events(ax, events, anchor, start, stop):
+    for time, kind in events:
+        if start <= time - anchor <= stop:
+            color, line = _WAVEFORM_EVENTS[kind]
+            ax.axvline(time - anchor, color=color, linestyle=line, linewidth=.7, zorder=3)
+
+
+def _render_fault_waveform_detail(payload, channels, relay_type, window):
+    """Compare the first fault and the first post-reclose fault on shared scales."""
+    if not window or not window.fault_episodes:
+        return b"", ""
+    from matplotlib.figure import Figure
+
+    time = np.asarray(payload.get("time") or [], dtype=float) * 1000
+    first = window.fault_episodes[0]
+    second = next((episode for episode in window.fault_episodes[1:] if episode.get("after_reclose")), None)
+    episodes = [first, second] if second else [first]
+    events = _waveform_events(payload, time, first["inception_time_ms"], window)
+    starts = [e["inception_time_ms"] for e in episodes]
+    anchors = starts.copy()
+    if second:
+        closes = [t for t, kind in events if kind == "reclose"]
+        if closes:
+            anchors[1] = min(closes, key=lambda at: abs(at - starts[1]))
+    phases = set(first.get("faulted_phases") or [])
+    if second:
+        phases.update(second.get("faulted_phases") or [])
+    phase = next(iter(phases)) if len(phases) == 1 else None
+    by_name = {str(c.get("canonical_name") or "").upper(): c for c in channels}
+    if relay_type in {"LINE", "87L", "87T", "CCP", "REF"}:
+        diff = next((name for name in by_name if name.startswith("IDIFF") and (not phase or name.endswith(phase))), None)
+        restraint = next((name for name in by_name if ("IREST" in name or "IBIAS" in name)
+                          and (not phase or name.endswith(phase))), None)
+    else:
+        diff = restraint = None
+    detail = [by_name[name] for name in (diff or f"I{phase}", restraint or f"V{phase}") if name in by_name]
+    if not detail and not phase:
+        detail = [c for c in channels if str(c.get("canonical_name") or "").upper() in {"IA", "IB", "IC"}][:3]
+    if not detail:
+        detail = channels[:2]
+
+    left = min(-20.0, *(start - anchor - 5 for start, anchor in zip(starts, anchors)))
+    right = max(85.0, *((e.get("clearing_time_ms") or start) - anchor + 10
+                        for e, start, anchor in zip(episodes, starts, anchors)))
+    trace_sets = []
+    for channel in detail:
+        values = np.asarray(channel.get("samples") or [], dtype=float)
+        x = time[:len(values)]
+        values = values[:len(x)]
+        masks = [(x >= anchor + left) & (x <= anchor + right) for anchor in anchors]
+        finite = np.concatenate([values[mask & np.isfinite(values)] for mask in masks])
+        if finite.size:
+            trace_sets.append((channel, x, values, masks, _nice_peak(np.max(np.abs(finite)))))
+    if not trace_sets:
+        return b"", ""
+
+    fig = Figure(figsize=(7.6, 0.6 + .60 * len(trace_sets)), dpi=180)
+    axes = fig.subplots(len(trace_sets), len(episodes), squeeze=False)
+    for row, (channel, x, values, masks, peak) in enumerate(trace_sets):
+        name = str(channel.get("canonical_name") or channel.get("name") or "")
+        unit = str(channel.get("unit") or "")
+        for col, (anchor, mask, ax) in enumerate(zip(anchors, masks, axes[row])):
+            ax.plot(x[mask] - anchor, values[mask], color=_WAVEFORM_TRACE, linewidth=.7)
+            _draw_waveform_events(ax, events, anchor, left, right)
+            ax.set(xlim=(left, right), ylim=(-peak, peak), yticks=[-peak, 0, peak])
+            ax.set_yticklabels([_fmt_peak(-peak), "0", _fmt_peak(peak)], fontsize=5.5)
+            if col == 0:
+                ax.set_ylabel(f"{name} ({unit})", fontsize=6)
+            if row == 0:
+                title = "Gangguan terekam" if window.method == "dead_time_recording" else "Gangguan awal"
+                ax.set_title(title if col == 0 else "Setelah reclose", fontsize=8)
+            if row == len(trace_sets) - 1:
+                ax.set_xlabel("ms dari CB close" if col and anchor != starts[col] else "ms dari awal gangguan", fontsize=6.5)
+            else:
+                ax.tick_params(labelbottom=False)
+            ax.tick_params(axis="both", labelsize=6, length=2, pad=1)
+            ax.grid(True, axis="both", color="#9aa0a6", linestyle=":", linewidth=.4)
+            for spine in ax.spines.values():
+                spine.set_linewidth(.4)
+                spine.set_color("#444444")
+    fig.subplots_adjust(left=.105, right=.98, top=.86, bottom=.20, hspace=.22, wspace=.20)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=180, facecolor="white")
+    note = "Skala waktu dan amplitudo setiap kanal sama di kedua panel." if second else ""
+    return buf.getvalue(), note
+
+
+def _build_analog_time_diagram_section(styles: dict, kicker: str, payload: dict, relay_type: str, event_window=None) -> list:
     channels = _select_analog_diagram_channels(payload, relay_type)
     if not channels:
         return []
+    if event_window is None:
+        from core.event_analysis import build_event_window
+        event_window = build_event_window(payload)
     center_ms = _event_center_ms(payload)
     if event_window and event_window.inception_time_ms is not None:
         center_ms = event_window.inception_time_ms
@@ -932,32 +1146,28 @@ def _build_analog_time_diagram_section(styles: dict, payload: dict, relay_type: 
     if not raw:
         return []
 
-    flowables: list = _section_header(styles, "COMTRADE", "Analog Time Diagram")
-    span_note = (
-        "Jendela mencakup seluruh episode: merah menandai inception, biru reclose, ungu SOTF/TOR."
-        if event_window and len(event_window.fault_episodes) > 1
-        else "Jendela di sekitar gangguan; garis merah menandai trigger/inception."
-    )
-    flowables.append(Paragraph(
-        "Kanal analog penting (arus & tegangan) ditumpuk dalam satu diagram dengan skala lokal "
-        "per-kanal. " + span_note,
-        styles["body_muted"],
-    ))
+    flowables: list = _section_header(styles, kicker, "Diagram Waveform")
+    events = _waveform_events(payload, np.asarray(payload["time"]) * 1000, center_ms, event_window)
+    labels = {"inception": "merah untuk awal gangguan" if event_window and event_window.fault_episodes else "merah untuk trigger",
+              "reclose": "jingga untuk CB close", "sotf": "ungu untuk SOTF/TOR", "trip": "abu-abu untuk trip"}
+    span_note = "Penanda waktu " + ", ".join(labels[kind] for kind in labels if any(k == kind for _, k in events)) + "."
+    if relay_type in {"21", "LINE"}:
+        span_note += " Kanal A, B, dan C masing-masing mewakili fasa R, S, dan T."
+    detail, note = _render_fault_waveform_detail(payload, channels, relay_type, event_window)
+    flowables.append(Paragraph(span_note, styles["body_muted"]))
     flowables.append(Spacer(1, 4))
 
-    img = Image(io.BytesIO(raw))
-    max_w = PAGE_W - 2 * MARGIN
-    max_h = 195 * mm
-    aspect = img.imageHeight / img.imageWidth if img.imageWidth else 1
-    target_w = max_w
-    target_h = target_w * aspect
-    if target_h > max_h:
-        target_h = max_h
-        target_w = target_h / aspect if aspect > 0 else max_w
-    img.drawWidth = target_w
-    img.drawHeight = target_h
-    img.hAlign = "LEFT"
-    flowables.append(img)
+    for is_detail, data, limit in ((False, raw, 102 if detail else 162), (True, detail, 51)):
+        if not data:
+            continue
+        if is_detail:
+            flowables.append(Paragraph("<b>Detail gangguan</b>" + (f" {note}" if note else ""), styles["body_muted"]))
+        img = Image(io.BytesIO(data))
+        scale = min((PAGE_W - 2 * MARGIN - 12) / img.imageWidth, limit * mm / img.imageHeight)
+        img.drawWidth = img.imageWidth * scale
+        img.drawHeight = img.imageHeight * scale
+        img.hAlign = "LEFT"
+        flowables.append(img)
     return [KeepTogether(flowables)]
 
 
@@ -1036,7 +1246,7 @@ def _render_binary_time_diagram(payload: dict, channels: list[dict], page_no: in
     return buf.getvalue()
 
 
-def _build_binary_time_diagram_section(styles: dict, payload: dict) -> list:
+def _build_binary_time_diagram_section(styles: dict, kicker: str, payload: dict) -> list:
     status_channels = [
         ch for ch in payload.get("status_channels", [])
         if any(int(value) == 1 for value in (ch.get("samples") or []))
@@ -1055,7 +1265,7 @@ def _build_binary_time_diagram_section(styles: dict, payload: dict) -> list:
     for idx, chunk in enumerate(chunks, start=1):
         if idx > 1:
             flowables.append(PageBreak())
-        flowables.extend(_section_header(styles, "COMTRADE", "Binary Time Diagram"))
+        flowables.extend(_section_header(styles, kicker, "Binary Time Diagram"))
         if idx == 1:
             flowables.append(Paragraph(
                 "Kanal digital aktif dirender ringkas seperti disturbance report. Garis merah menunjukkan trigger/event reference.",
@@ -1084,13 +1294,15 @@ def _build_binary_time_diagram_section(styles: dict, payload: dict) -> list:
     return flowables
 
 
-def _build_electrical_section(styles: dict, elec: dict) -> list:
+def _build_electrical_section(styles: dict, kicker: str, elec: dict) -> list:
     if not elec:
         return []
-    timing_source = elec.get("timing_source")
+    timing_source = {"status_waveform_episodes": "relay status + waveform", "status_channel": "relay status",
+                     "status_waveform_aligned": "relay status + waveform"}.get(elec.get("timing_source"))
+    phase = _PLN_PHASE.get(elec.get("reference_phase"), elec.get("reference_phase") or "?")
     rows = [
         (
-            "Waktu inception",
+            "Awal gangguan",
             (
                 f"{elec['inception_time_ms']:.1f} ms ({timing_source})"
                 if elec.get("inception_time_ms") is not None and timing_source
@@ -1099,19 +1311,19 @@ def _build_electrical_section(styles: dict, elec: dict) -> list:
         ),
         ("Durasi gangguan", f"{elec['fault_duration_ms']:.1f} ms" if elec.get("fault_duration_ms") is not None else "—"),
         ("Trip time", f"{elec['trip_time_ms']:.1f} ms ({elec.get('trip_time_source', '—')})" if elec.get("trip_time_ms") is not None else "—"),
-        ("A/R dead time", f"{elec['ar_dead_time_ms']:.1f} ms" if elec.get("ar_dead_time_ms") is not None else "—"),
-        ("I peak fasa A", _format_number(elec.get("i_peak_ia_a"), " A")),
-        ("I peak fasa B", _format_number(elec.get("i_peak_ib_a"), " A")),
-        ("I peak fasa C", _format_number(elec.get("i_peak_ic_a"), " A")),
-        (f"V sag fasa {elec.get('reference_phase') or '?'}", _format_number(elec.get("v_sag_pct"), " %", 1)),
-        ("I positive sequence", _format_number(elec.get("i_pos_seq_a"), " A")),
-        ("I negative sequence", _format_number(elec.get("i_neg_seq_a"), " A")),
-        ("I zero sequence", _format_number(elec.get("i_zero_seq_a"), " A")),
-        (f"|Z_{elec.get('reference_phase') or '?'}| semu inception", _format_number(elec.get("z_at_inception_ohm"), " Ω")),
-        (f"|Z_{elec.get('reference_phase') or '?'}| semu minimum", _format_number(elec.get("z_min_ohm"), " Ω")),
-        ("R semu fasa terpilih", _format_number(elec.get("r_at_fault_ohm"), " Ω")),
-        ("X semu fasa terpilih", _format_number(elec.get("x_at_fault_ohm"), " Ω")),
-        ("Z semu angle", _format_number(elec.get("z_angle_deg"), " °", 1)),
+        ("Dead time hingga A/R Close", f"{elec['ar_dead_time_ms']:.2f} ms" if elec.get("ar_dead_time_ms") is not None else "—"),
+        ("Arus puncak, fasa R", _format_number(elec.get("i_peak_ia_a"), " A")),
+        ("Arus puncak, fasa S", _format_number(elec.get("i_peak_ib_a"), " A")),
+        ("Arus puncak, fasa T", _format_number(elec.get("i_peak_ic_a"), " A")),
+        (f"Voltage sag, fasa {phase}", _format_number(elec.get("v_sag_pct"), " %", 1)),
+        ("Positive-sequence current", _format_number(elec.get("i_pos_seq_a"), " A")),
+        ("Negative-sequence current", _format_number(elec.get("i_neg_seq_a"), " A")),
+        ("Zero-sequence current", _format_number(elec.get("i_zero_seq_a"), " A")),
+        (f"Apparent impedance, fasa {phase}", _format_number(elec.get("z_stable_ohm"), " Ω")),
+        ("Minimum apparent impedance", _format_number(elec.get("z_min_ohm"), " Ω")),
+        ("Apparent resistance (R)", _format_number(elec.get("r_at_fault_ohm"), " Ω")),
+        ("Apparent reactance (X)", _format_number(elec.get("x_at_fault_ohm"), " Ω")),
+        ("Impedance angle", _format_number(elec.get("z_angle_deg"), " °", 1)),
     ]
 
     # Two-column layout for compactness
@@ -1150,11 +1362,22 @@ def _build_electrical_section(styles: dict, elec: dict) -> list:
         ("BOX", (0, 0), (-1, -1), 0.4, BRAND_BORDER),
         ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, BRAND_BG_SOFT]),
     ]))
-    notes = [Paragraph(_safe_text(elec["impedance_note"]), styles["body_muted"])] if elec.get("impedance_note") else []
-    return _section_header(styles, "SECTION 2", "Parameter Elektrikal") + [pair_table] + notes
+    notes = [Paragraph("Apparent phase impedance adalah rasio fasor V/I pada fasa yang sama. Ground-loop impedance memakai kompensasi arus residual.", styles["body_muted"])] if elec.get("impedance_note") else []
+
+    details = []
+    for episode in elec.get("episodes", []):
+        block = [Paragraph(f"<b>Episode {episode['episode_index'] + 1}</b>", styles["body"])]
+        for phase, metrics in episode["phases"].items():
+            peak = _format_number(metrics.get("i_peak_a"), " A")
+            sag = _format_number(metrics.get("v_sag_pct"), " %", 1)
+            impedance = _format_number(metrics.get("z_stable_ohm"), " " + chr(937))
+            block.append(Paragraph(f"Fasa {_PLN_PHASE.get(phase, phase)} | Arus puncak {peak} | Voltage sag {sag} | Apparent impedance {impedance}",
+                                   styles["body_muted"]))
+        details.append(KeepTogether(block))
+    return _section_header(styles, kicker, "Fault Electrical Characteristics") + [pair_table] + notes + details
 
 
-def _build_ai_analysis_section(styles: dict, ai_analysis: Optional[dict]) -> list:
+def _build_ai_analysis_section(styles: dict, kicker: str, ai_analysis: Optional[dict], *, distance_report: bool = False) -> list:
     """Render the AI fault-cause analysis as its own PDF section.
 
     Includes top-N cause ranking (with confidence bars) and the structured
@@ -1165,40 +1388,24 @@ def _build_ai_analysis_section(styles: dict, ai_analysis: Optional[dict]) -> lis
 
     cause_ranking = ai_analysis.get("cause_ranking") or []
     evidence = ai_analysis.get("evidence") or []
+    if distance_report:
+        evidence = [item for item in evidence if isinstance(item, dict)
+                    and item.get("severity") in {"critical", "warning"} and item.get("kind") != "context"]
     fault_type = ai_analysis.get("fault_type")
-    overall_conf = ai_analysis.get("overall_confidence")
 
-    if not cause_ranking and not evidence and not fault_type:
+    if not cause_ranking and not evidence and (distance_report or not fault_type):
         return []
 
     flowables: list = []
-    flowables.extend(_section_header(styles, "SECTION 3", "Analisis AI — Fault Cause" if cause_ranking else "Interpretasi kejadian — proteksi & reclose"))
-
-    # Header summary line (fault type + overall confidence)
-    summary_bits = []
-    if isinstance(fault_type, str) and fault_type.strip():
-        ft_label = {
-            "transient": "Transient (sementara)",
-            "permanent": "Permanent (menetap)",
-            "none": "Tidak ada gangguan",
-        }.get(fault_type.lower(), fault_type)
-        context = ai_analysis.get("event_context") or {}
-        summary_bits.append(f"<b>Pemulihan:</b> {context['summary']}" if context.get("summary") else f"<b>Jenis kejadian:</b> {ft_label}")
-    if isinstance(overall_conf, (int, float)) and fault_type != "none" and cause_ranking:
-        pct = overall_conf * 100 if overall_conf <= 1 else overall_conf
-        confidence_label = "Skor model penyebab" if (ai_analysis.get("cause_assessment") or {}).get("confidence_kind") == "model_score" else "Skor aturan penyebab"
-        summary_bits.append(f"<b>{confidence_label}:</b> {pct:.0f}%")
-    if summary_bits:
-        flowables.append(Paragraph(" &nbsp;·&nbsp; ".join(summary_bits), styles["body"]))
-        flowables.append(Spacer(1, 4))
+    flowables.extend(_section_header(styles, kicker, "Analisis Penyebab" if cause_ranking else "Bukti Diagnostik"))
 
     # Cause ranking table
     if isinstance(cause_ranking, list) and cause_ranking:
         top_n = cause_ranking
         header = [
             Paragraph("<b>#</b>", styles["body_muted"]),
-            Paragraph("<b>Cause</b>", styles["body_muted"]),
-            Paragraph("<b>Label</b>", styles["body_muted"]),
+            Paragraph("<b>Kode</b>", styles["body_muted"]),
+            Paragraph("<b>Hipotesis</b>", styles["body_muted"]),
             Paragraph("<b>Skor</b>", styles["body_muted"]),
         ]
         data = [header]
@@ -1207,6 +1414,8 @@ def _build_ai_analysis_section(styles: dict, ai_analysis: Optional[dict]) -> lis
                 continue
             cause = str(item.get("cause") or "—")
             label = str(item.get("label") or cause)
+            if distance_report:
+                label = _CAUSE_LABELS.get(cause, label)
             conf = item.get("confidence")
             if isinstance(conf, (int, float)):
                 pct = conf * 100 if conf <= 1 else conf
@@ -1241,9 +1450,16 @@ def _build_ai_analysis_section(styles: dict, ai_analysis: Optional[dict]) -> lis
         flowables.append(rank_table)
         flowables.append(Spacer(1, 6))
 
+    if distance_report and cause_ranking:
+        note = "Peringkat hipotesis berdasarkan sinyal rekaman. Verifikasi penyebab dengan bukti kejadian."
+        if cause_ranking[0].get("cause") == "PETIR":
+            note = ("Data LDS diperlukan untuk menilai sambaran dan membedakan "
+                    "shielding failure dari backflashover.")
+        flowables.append(Paragraph(note, styles["body_muted"]))
+
     # Evidence list — structured items with severity coloring
     if isinstance(evidence, list) and evidence:
-        flowables.append(Paragraph("<b>Bukti pendukung (evidence)</b>", styles["body"]))
+        flowables.append(Paragraph("<b>Bukti pendukung</b>", styles["body"]))
         flowables.append(Spacer(1, 2))
 
         rows = []
@@ -1296,7 +1512,7 @@ def _build_ai_analysis_section(styles: dict, ai_analysis: Optional[dict]) -> lis
     return flowables
 
 
-def _build_diff_relay_section(styles: dict, payload: dict, relay_type: str, settings: Optional[dict]) -> list:
+def _build_diff_relay_section(styles: dict, payload: dict, relay_type: str, settings: Optional[dict], kicker: str = "RELAY") -> list:
     det = detect_fault_presence(payload)
     if det.no_fault:
         title = "Transformer Differential Summary" if relay_type in ("87T", "REF") else "87L Differential Summary"
@@ -1306,7 +1522,7 @@ def _build_diff_relay_section(styles: dict, payload: dict, relay_type: str, sett
             ("Data mode", "NO_FAULT"),
             ("Gate reasons", "; ".join(det.reasons)),
         ]
-        return _section_header(styles, "RELAY", title) + [_kv_table(rows, (40 * mm, 85 * mm))]
+        return _section_header(styles, kicker, title) + [_kv_table(rows, (40 * mm, 85 * mm))]
 
     params = _default_diff_params()
     diff_settings = (settings or {}).get("diff") if isinstance(settings, dict) else None
@@ -1316,7 +1532,7 @@ def _build_diff_relay_section(styles: dict, payload: dict, relay_type: str, sett
     try:
         result = _compute_87t(payload, params) if relay_type in ("87T", "REF") else _compute_diff_restraint(payload, params)
     except Exception as exc:
-        return _section_header(styles, "RELAY", "Differential / Restraint") + [
+        return _section_header(styles, kicker, "Differential / Restraint") + [
             Paragraph(f"<i>Ringkasan differential tidak dapat dihitung: {_safe_text(exc)}</i>", styles["body_muted"])
         ]
 
@@ -1337,10 +1553,10 @@ def _build_diff_relay_section(styles: dict, payload: dict, relay_type: str, sett
         ("Slope 1 / Slope 2", f"{float(params.get('slope1', 0)):.2f} / {float(params.get('slope2', 0)):.2f}"),
         ("I-DIFF>> fast", _format_number(params.get("idiff_fast"), " pu", 2)),
     ]
-    return _section_header(styles, "RELAY", title) + [_kv_table(rows, (55 * mm, 70 * mm))]
+    return _section_header(styles, kicker, title) + [_kv_table(rows, (55 * mm, 70 * mm))]
 
 
-def _build_ocr_section(styles: dict, payload: dict, settings: Optional[dict]) -> list:
+def _build_ocr_section(styles: dict, payload: dict, settings: Optional[dict], kicker: str = "RELAY") -> list:
     if not isinstance(settings, dict):
         return []
     ocr = settings.get("ocr")
@@ -1375,18 +1591,18 @@ def _build_ocr_section(styles: dict, payload: dict, settings: Optional[dict]) ->
         ("I / Is", _format_number(ratio, " x", 2) if ratio is not None else "N/A"),
         ("Theoretical trip time", _format_number(trip_time, " s", 3) if trip_time is not None else "N/A"),
     ]
-    return _section_header(styles, "RELAY", "Overcurrent / SBEF Setting Summary") + [_kv_table(rows, (55 * mm, 70 * mm))]
+    return _section_header(styles, kicker, "Overcurrent / SBEF Setting Summary") + [_kv_table(rows, (55 * mm, 70 * mm))]
 
 
-def _build_relay_specific_section(styles: dict, payload: dict, relay_type: str, settings: Optional[dict]) -> list:
+def _build_relay_specific_section(styles: dict, payload: dict, relay_type: str, settings: Optional[dict], kicker: str = "RELAY") -> list:
     if relay_type == "LINE" and not _line_diff_evidence(payload)["has_87l"]:
         # F5.8, as in the line workspace: no 87L summary without 87L evidence
         # (computed from local currents alone it reads as a huge Idiff).
         return []
     if relay_type in ("LINE", "87L", "CCP", "87T", "REF"):
-        return _build_diff_relay_section(styles, payload, relay_type, settings)
+        return _build_diff_relay_section(styles, payload, relay_type, settings, kicker)
     if relay_type in ("OCR", "SBEF"):
-        return _build_ocr_section(styles, payload, settings)
+        return _build_ocr_section(styles, payload, settings, kicker)
     return []
 
 
@@ -1400,15 +1616,15 @@ CATEGORY_HEX = {
 }
 CATEGORY_LABEL = {
     "trip":    "Trip",
-    "zone":    "Zona",
+    "zone":    "Zone",
     "reclose": "Auto-Reclose",
-    "breaker": "PMT / CB",
-    "comms":   "Teleproteksi",
-    "other":   "Lain",
+    "breaker": "Circuit breaker",
+    "comms":   "Teleprotection",
+    "other":   "Other",
 }
 
 
-def _build_soe_section(styles: dict, events: list) -> list:
+def _build_soe_section(styles: dict, kicker: str, events: list) -> list:
     """Render Sequence of Events as a tabular section.
 
     Replaces the digital-status strip plot — table form is more readable in a
@@ -1418,7 +1634,7 @@ def _build_soe_section(styles: dict, events: list) -> list:
         return []
 
     flowables: list = []
-    flowables.extend(_section_header(styles, "SECTION 4", "Sequence of Events (SOE)"))
+    flowables.extend(_section_header(styles, kicker, "Sequence of Events (SOE)"))
 
     header = [
         Paragraph("<b>Time (ms)</b>", styles["body_muted"]),
@@ -1426,7 +1642,7 @@ def _build_soe_section(styles: dict, events: list) -> list:
         Paragraph("<b>Kanal</b>", styles["body_muted"]),
         Paragraph("<b>State</b>", styles["body_muted"]),
         Paragraph("<b>Kategori</b>", styles["body_muted"]),
-        Paragraph("<b>Keterangan</b>", styles["body_muted"]),
+        Paragraph("<b>Catatan</b>", styles["body_muted"]),
     ]
     data = [header]
 
@@ -1466,10 +1682,10 @@ def _build_soe_section(styles: dict, events: list) -> list:
         colWidths=[
             18 * mm,  # time
             18 * mm,  # delta
-            32 * mm,  # channel
+            50 * mm,  # channel
             18 * mm,  # state
-            24 * mm,  # category
-            usable - (18 + 18 + 32 + 18 + 24) * mm,  # label fills the rest
+            34 * mm,  # category
+            usable - (18 + 18 + 50 + 18 + 34) * mm,  # label fills the rest
         ],
         hAlign="LEFT",
         repeatRows=1,
@@ -1479,8 +1695,8 @@ def _build_soe_section(styles: dict, events: list) -> list:
         ("FONT", (0, 0), (-1, -1), "Helvetica", 8),
         ("LEFTPADDING", (0, 0), (-1, -1), 5),
         ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
         ("BACKGROUND", (0, 0), (-1, 0), BRAND_BG_SOFT),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BRAND_BG_SOFT]),
         ("LINEBELOW", (0, 0), (-1, -2), 0.2, BRAND_BORDER),
@@ -1490,19 +1706,16 @@ def _build_soe_section(styles: dict, events: list) -> list:
     return flowables
 
 
-def _build_chart_block(styles: dict, kicker: str, chart: ChartImage, max_height_mm: float = 90) -> list:
-    """Decode base64 PNG and add as a sized Image flowable."""
+def _chart_image(styles: dict, chart: ChartImage, max_height_mm: float):
+    """Decode the base64 PNG into an Image sized to the frame width, or a
+    note in its place when it cannot be decoded."""
     try:
         raw = base64.b64decode(chart.image_b64)
     except Exception:
-        return [
-            Paragraph(kicker, styles["section_kicker"]),
-            Paragraph(chart.title, styles["section"]),
-            Paragraph(
-                f"<i>Chart tidak dapat dimuat ({chart.id}).</i>",
-                styles["body_muted"],
-            ),
-        ]
+        return Paragraph(
+            f"<i>Chart tidak dapat dimuat ({_safe_text(chart.id)}).</i>",
+            styles["body_muted"],
+        )
 
     buf = io.BytesIO(raw)
     img = Image(buf)
@@ -1518,11 +1731,53 @@ def _build_chart_block(styles: dict, kicker: str, chart: ChartImage, max_height_
     img.drawWidth = target_w
     img.drawHeight = target_h
     img.hAlign = "LEFT"
-    return [
-        Paragraph(kicker, styles["section_kicker"]),
-        Paragraph(chart.title, styles["section"]),
-        img,
+    return img
+
+
+def _build_chart_block(styles: dict, kicker: str, chart: ChartImage, max_height_mm: float = 90) -> list:
+    """A chart under its own section header, kept on one page with it."""
+    return [KeepTogether(_section_header(styles, kicker, chart.title) + [_chart_image(styles, chart, max_height_mm)])]
+
+
+# Each locus figure is named by its loop family and the loops it draws,
+# under one "Impedance Locus" header, rather than by the page's chart title.
+LOCUS_FIGURES = {
+    "impedance_locus":        ("R-X Trajectory", ""),
+    "impedance_locus_ground": ("Phase-to-Ground", "ZA, ZB, ZC"),
+    "impedance_locus_phase":  ("Phase-to-Phase", "ZAB, ZBC, ZCA"),
+}
+
+
+def _build_locus_section(styles: dict, kicker: str, charts: list[ChartImage]) -> list:
+    """The impedance locus charts under one section header. Each figure's
+    name sits on a ruled line right above its image and is kept on one page
+    with it; the section header stays with the first figure."""
+    figures = []
+    for chart in charts:
+        name, loops = LOCUS_FIGURES.get(chart.id, (chart.title, ""))
+        text = _safe_text(name)
+        if loops:
+            text += f" <font name='Helvetica' color='#64748b'>· {_safe_text(loops)}</font>"
+        head = Table([[Paragraph(text, styles["figure_head"])]], colWidths=[PAGE_W - 2 * MARGIN], hAlign="LEFT")
+        head.setStyle(TableStyle([
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.4, BRAND_BORDER),
+        ]))
+        figures.append([head, Spacer(1, 4), _chart_image(styles, chart, 150)])
+    if not figures:
+        return []
+
+    header = _section_header(styles, kicker, "Impedance Locus") + [
+        Paragraph("Lintasan apparent impedance pada bidang R-X (ohm sekunder), dikelompokkan menurut fault loop.", styles["body_muted"]),
+        Spacer(1, 6),
     ]
+    blocks = [KeepTogether(header + figures[0])]
+    for figure in figures[1:]:
+        blocks += [Spacer(1, 12), KeepTogether(figure)]
+    return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -1546,11 +1801,14 @@ def _build_pdf(payload: dict, request: ReportRequest, analysis_id: str) -> bytes
     station = payload.get("station_name") or "Stasiun Tidak Diketahui"
     device = payload.get("rec_dev_id") or "Device Tidak Diketahui"
 
-    no_fault = bool(request.ai_analysis.get("no_fault")) if request.ai_analysis else False
+    ai_analysis = request.ai_analysis
+    if is_line_distance and ai_analysis is not None:
+        from ..ml_predict import run_ml_prediction
+
+        ai_analysis = run_ml_prediction(payload, relay_type)
+    no_fault = bool(ai_analysis.get("no_fault")) if ai_analysis else False
 
     fault_class = _compute_fault_classification(payload) if is_line_distance else None
-    # On a no-fault record the impedance trajectory is computed from load V/I and
-    # is meaningless; suppress the fault electrical params from the report.
     elec = _compute_electrical_params(payload) if is_line_distance and not no_fault else {}
 
     buf = io.BytesIO()
@@ -1579,86 +1837,25 @@ def _build_pdf(payload: dict, request: ReportRequest, analysis_id: str) -> bytes
     styles = _build_styles()
 
     story: list = []
+    event_window = None
     if is_line_distance:
         context = build_record_analysis(analysis_id, payload)
-        sequence = context.event_window.sequence if context.event_window else {}
-        story.extend([
-            Paragraph("KONTEKS KEJADIAN", styles["section_kicker"]),
-            Paragraph("Urutan gangguan dan respons proteksi", styles["section"]),
-            Paragraph(f"{len(context.fault_episodes)} episode gangguan dalam satu rekaman. Dead time tidak dihitung sebagai durasi gangguan.", styles["body"]),
-        ])
-        if sequence.get("mechanical_close_confirmed"):
-            text = "PMT menutup kembali. "
-            text += "Pemulihan gagal; gangguan muncul kembali setelah reclose." if sequence.get("refault_after_reclose") else "Hasil pemulihan: " + sequence.get("restoration_outcome", "unknown") + "."
-            if sequence.get("sotf_after_reclose"):
-                text += " SOTF/TOR trip sesudah penutupan kembali."
-            story.append(Paragraph(text, styles["body"]))
-        for episode in context.fault_episodes:
-            start, end, duration = (episode.get(k) for k in ("inception_time_ms", "clearing_time_ms", "fault_duration_ms"))
-            detail = f"Episode {episode['episode_index'] + 1}: mulai {start:.1f} ms" if start is not None else f"Episode {episode['episode_index'] + 1}"
-            if end is not None and duration is not None:
-                detail += f", padam {end:.1f} ms, durasi {duration:.1f} ms."
-            story.append(Paragraph(detail, styles["body"]))
-        if context.episode_signatures.get("episodes"):
-            story.append(Paragraph("<b>Signature per episode:</b> ukuran elektrikal, bukan konfirmasi penyebab. Fitur tambahan belum dipakai model aktif.", styles["body_muted"]))
-            for signature in context.episode_signatures["episodes"]:
-                currents = [ch for ch in signature.get("channels", []) if ch["measurement"] == "current" and ch.get("phase") in signature.get("faulted_phases", [])]
-                for ch in currents:
-                    detail = f"Episode {signature['episode_index'] + 1}, fasa {ch['phase']}: puncak {ch['peak_abs']:.1f}, RMS {ch['rms']:.1f} {ch.get('unit') or ''}."
-                    detail += " Referensi sehat sebelum gangguan pertama." if signature["reference"] == "first_episode_prefault" else " Referensi sehat tidak tersedia."
-                    story.append(Paragraph(xml_escape(detail), styles["body_muted"]))
-        for row in context.reasoning.get("conclusions", []):
-            if row["key"] in {"trip_path", "trip_reclose"}:
-                story.append(Paragraph(xml_escape(row["title"]), styles["body"]))
-                for evidence in row["evidence"]:
-                    story.append(Paragraph(xml_escape(evidence), styles["body_muted"]))
-        story.append(Spacer(1, 10))
+        event_window = context.event_window
     if is_line_distance and fault_class is not None:
-        story.append(_build_conclusion(styles, fault_class, request.ai_analysis, elec))
+        story.append(_build_conclusion(styles, fault_class, ai_analysis, elec, event_window))
     else:
-        story.append(_build_generic_conclusion(styles, payload, relay_label, request.ai_analysis))
-    story.append(Spacer(1, 10))
-
-    ai_section = _build_ai_analysis_section(styles, request.ai_analysis)
-    if ai_section:
-        story.extend(ai_section)
-        story.append(Spacer(1, 8))
-
-    if is_line_distance:
-        story.extend(_build_electrical_section(styles, elec))
-        story.append(Spacer(1, 8))
-
-    relay_section = _build_relay_specific_section(styles, payload, relay_type, request.relay_settings)
-    if relay_section:
-        story.extend(relay_section)
-        story.append(Spacer(1, 8))
-
-    soe_section = _build_soe_section(styles, request.soe_events)
-    if soe_section:
-        story.extend(soe_section)
-        story.append(Spacer(1, 8))
-
-    analog_section = _build_analog_time_diagram_section(styles, payload, relay_type, context.event_window if is_line_distance else None)
-    if analog_section:
-        story.extend(analog_section)
-        story.append(Spacer(1, 8))
-
-    # Digital transitions are already represented by SOE. Keep the binary
-    # timing view as an optional bottom section for cases that need it.
-    binary_section = _build_binary_time_diagram_section(styles, payload) if request.include_binary_diagram else []
+        story.append(_build_generic_conclusion(styles, payload, relay_label, ai_analysis))
+    story.append(Spacer(1, 15))
 
     chart_titles = {
-        "impedance_locus":        ("VISUALISASI", "Impedance Locus (R-X Trajectory)"),
-        "impedance_locus_ground": ("VISUALISASI", "Impedance Locus — Phase-to-Ground"),
-        "impedance_locus_phase":  ("VISUALISASI", "Impedance Locus — Phase-to-Phase"),
-        "waveform_strip":         ("VISUALISASI", "Strip Waveform & Locus Events"),
-        "waveform_voltage":       ("VISUALISASI", "Waveform Tegangan"),
-        "waveform_current":       ("VISUALISASI", "Waveform Arus"),
-        "diff_restraint":         ("VISUALISASI", "Diff / Restraint Plot"),
-        "overcurrent_overlay":    ("VISUALISASI", "Overcurrent Overlay"),
+        "waveform_strip":      "Strip Waveform & Locus Events",
+        "waveform_voltage":    "Waveform Tegangan",
+        "waveform_current":    "Waveform Arus",
+        "diff_restraint":      "Diff / Restraint Plot",
+        "overcurrent_overlay": "Overcurrent Overlay",
     }
 
-    # The composite Analog Time Diagram replaces the per-channel webapp
+    # The composite Diagram Waveform replaces the per-channel webapp
     # waveform screenshots — drop those so the PDF stays a concise summary.
     redundant_chart_ids = {"waveform_voltage", "waveform_current", "waveform_strip"}
 
@@ -1666,36 +1863,50 @@ def _build_pdf(payload: dict, request: ReportRequest, analysis_id: str) -> bytes
         chart for chart in request.charts
         if chart.id not in redundant_chart_ids and not chart.id.startswith("waveform_analog_")
     ]
-    locus_ids = {"impedance_locus", "impedance_locus_ground", "impedance_locus_phase"}
-    non_locus_charts = [chart for chart in visible_charts if chart.id not in locus_ids]
+    non_locus_charts = [chart for chart in visible_charts if chart.id not in LOCUS_FIGURES]
     # No fault → no meaningful impedance locus; drop those charts entirely.
-    locus_charts = [] if no_fault else [chart for chart in visible_charts if chart.id in locus_ids]
+    locus_charts = [] if no_fault else [chart for chart in visible_charts if chart.id in LOCUS_FIGURES]
 
-    for chart in non_locus_charts:
-        kicker, default_title = chart_titles.get(chart.id, ("VISUALISASI", chart.title))
-        title = chart.title or default_title
-        story.extend(_build_chart_block(
-            styles,
-            kicker,
-            ChartImage(id=chart.id, title=title, image_b64=chart.image_b64),
-            max_height_mm=90,
-        ))
-        story.append(Spacer(1, 8))
-
-    if binary_section:
-        story.extend(binary_section)
-        story.append(Spacer(1, 8))
-
-    for chart in locus_charts:
-        kicker, default_title = chart_titles.get(chart.id, ("VISUALISASI", chart.title))
-        title = chart.title or default_title
-        story.extend(_build_chart_block(
-            styles,
-            kicker,
-            ChartImage(id=chart.id, title=title, image_b64=chart.image_b64),
-            max_height_mm=150,
-        ))
-        story.append(Spacer(1, 8))
+    # The body sections in print order, each built under the SECTION number
+    # it takes; a section with nothing to print takes no number.
+    if is_line_distance:
+        sections = [
+            lambda kicker: _build_analog_time_diagram_section(styles, kicker, payload, relay_type, event_window),
+            lambda kicker: _build_context_section(styles, context, kicker),
+            lambda kicker: _build_electrical_section(styles, kicker, elec),
+            lambda kicker: _build_relay_specific_section(styles, payload, relay_type, request.relay_settings, kicker),
+            lambda kicker: _build_soe_section(styles, kicker, request.soe_events),
+            lambda kicker: _build_ai_analysis_section(styles, kicker, ai_analysis, distance_report=True),
+        ]
+    else:
+        sections = [
+            lambda kicker: _build_ai_analysis_section(styles, kicker, ai_analysis),
+            lambda kicker: _build_relay_specific_section(styles, payload, relay_type, request.relay_settings, kicker),
+            lambda kicker: _build_soe_section(styles, kicker, request.soe_events),
+            lambda kicker: _build_analog_time_diagram_section(styles, kicker, payload, relay_type, event_window),
+        ]
+    sections += [
+        *[
+            lambda kicker, chart=chart: _build_chart_block(
+                styles,
+                kicker,
+                ChartImage(id=chart.id, title=chart.title or chart_titles.get(chart.id, chart.id), image_b64=chart.image_b64),
+            )
+            for chart in non_locus_charts
+        ],
+        # Digital transitions are already represented by SOE. Keep the binary
+        # timing view as an optional bottom section for cases that need it.
+        lambda kicker: _build_binary_time_diagram_section(styles, kicker, payload) if request.include_binary_diagram else [],
+        lambda kicker: _build_locus_section(styles, kicker, locus_charts),
+    ]
+    number = 1
+    for build in sections:
+        flowables = build(f"SECTION {number}")
+        if flowables:
+            # A section starts on the next page when too little room is left
+            # for its header and the first rows under it.
+            story += [CondPageBreak(40 * mm), *flowables, Spacer(1, 8)]
+            number += 1
 
     doc.build(story)
     return buf.getvalue()

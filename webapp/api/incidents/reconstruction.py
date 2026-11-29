@@ -207,6 +207,7 @@ def _physical_cause_evidence(
             "fault_type": result.get("fault_type"),
             "event_context": result.get("event_context"),
             "cause_assessment": result.get("cause_assessment"),
+            "rule_audit": meta.get("rule_audit"),
             "episode_signatures": result.get("episode_signatures"),
             # Set only when this record's protection type isn't one the line
             # -fault classifier is built for (e.g. "87T") — distinguishes
@@ -344,8 +345,46 @@ def _observed_incident_facts(records: list[IncidentRecord], episodes: list[Fault
     }
 
 
+def _distinct_recorded_fault_count(records: list[IncidentRecord], axis: TimeAxis) -> Optional[int]:
+    """Merge aligned waveform intervals and SOTF points, not capture groups."""
+    intervals = []
+    for record in records:
+        snapshot = record.canonical_snapshot or {}
+        if (snapshot.get("protection_interpretation") or {}).get("event_class") == "NO_FAULT_TRIGGER":
+            continue
+        window = snapshot.get("event_window") or {}
+        for episode in window.get("fault_episodes") or []:
+            start_ms = episode.get("inception_time_ms")
+            if start_ms is None:
+                continue
+            start = axis.absolute(record, start_ms / 1000)
+            end = axis.absolute(record, (episode.get("clearing_time_ms") or start_ms) / 1000)
+            if start is None or end is None:
+                return None
+            intervals.append((start, end))
+        for operation in (window.get("sequence") or {}).get("sotf_trips") or []:
+            at = axis.absolute(record, operation["time_ms"] / 1000)
+            if at is None:
+                return None
+            intervals.append((at, at))
+    if not intervals:
+        return None
+    try:
+        intervals.sort()
+        merged = []
+        for start, end in intervals:
+            if merged and (start - merged[-1][1]).total_seconds() <= .02:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+        return len(merged)
+    except TypeError:
+        return None  # clocks cannot be compared; do not claim an aligned count
+
+
 def _protection_sequence_interpretation(episodes: list[FaultEpisode], relationships: list[RecordRelationship],
-                                       records: Optional[list[IncidentRecord]] = None) -> dict[str, Any]:
+                                       records: Optional[list[IncidentRecord]] = None,
+                                       axis: Optional[TimeAxis] = None) -> dict[str, Any]:
     # Capture groups are not physical-fault counts: one file can contain
     # initial fault + reclose + SOTF, and a dead-time file can omit inception.
     # Preserve the explicit, verified record chronology at incident level.
@@ -358,6 +397,9 @@ def _protection_sequence_interpretation(episodes: list[FaultEpisode], relationsh
         if count == 1 and any((r.canonical_snapshot.get("event_window") or {}).get("fault_episodes")
                               and r.incident_record_id not in {rid for rid, _seq in sotf} for r in records or []):
             count = 2  # initial fault is captured separately from the SOTF
+        measured_count = _distinct_recorded_fault_count(records or [], axis or build_time_axis(records or []))
+        if measured_count is not None:
+            count = max(count, measured_count)
         return {"event_class": "RECLOSE_REFAULT_SOTF",
                 "summary": "Breaker closure was confirmed, followed by a renewed fault and SOTF/TOR trip; restoration failed.",
                 "evidence_record_ids": [rid for rid, _seq in sotf],
@@ -387,11 +429,11 @@ def _protection_sequence_interpretation(episodes: list[FaultEpisode], relationsh
         elif last.reclose_outcome == "failed":
             final_txt = "The reclose after the last fault failed."
         else:
-            final_txt = "No reclose of the last fault was captured in the attached records (the line may have locked out)."
+            final_txt = "No reclose of the last fault was captured in the attached records."
         return {
             "event_class": "RECLOSE_THEN_REFAULT",
             "summary": (
-                f"A fault was cleared and the line reclosed successfully, but it faulted again {delay_txt} after "
+                f"A fault was cleared and the line re-energized, then faulted again {delay_txt} after "
                 f"the reclose — the reclose did not hold. {final_txt}"
             ),
         }
@@ -416,9 +458,9 @@ def _protection_sequence_interpretation(episodes: list[FaultEpisode], relationsh
             "summary": f"{len(episodes)} episodes with a similar fault signature were separated by clear intervals, consistent with repeated independent faults.",
         }
 
-    if all(t in ("RECLOSE_SEQUENCE",) for t in relation_types):
+    if all(t == "RECLOSE_SEQUENCE" for t in relation_types):
         return {
-            "event_class": "TRANSIENT_FAULT_WITH_RECLOSE_SEQUENCE",
+            "event_class": "FAULT_WITH_RECLOSE_SEQUENCE",
             "summary": "A fault episode was followed by a captured breaker reclose sequence.",
         }
 
@@ -474,18 +516,18 @@ def _refault_after_reclose_signals(episodes: list[FaultEpisode]) -> list[dict[st
                 f"The faulted phases differ ({'-'.join(sorted(prev_phases))} then {'-'.join(sorted(cur_phases))})."
             )
         signals.append({
-            "hypothesis": "REFAULT_AFTER_SUCCESSFUL_RECLOSE",
+            "hypothesis": "REFAULT_AFTER_SUCCESSFUL_RECLOSE" if prev.reclose_outcome == "successful" else "REFAULT_AFTER_RECLOSE",
             "mechanism_signal": "CONSISTENT_WITH_PERSISTENT_PHYSICAL_CONTACT",
             "confidence": 0.6 if same else 0.45,
             "episode_indices": [prev.episode_index, cur.episode_index],
             "evidence_for": [
-                f"The line faulted again {when} after a successful reclose"
+                f"The line faulted again {when} after re-energization"
                 + (f", on the same phases ({'-'.join(sorted(cur_phases))})." if same else "."),
             ],
             "evidence_against": evidence_against,
             "description": (
-                "The line was re-energized healthy and faulted again within seconds, so the cause of the first "
-                "fault did not go away when the breaker tripped. That is more consistent with something still near "
+                "The line re-energized and faulted again within seconds. A persistent cause could have "
+                "remained after the breaker tripped. This pattern is consistent with something still near "
                 "the conductor (e.g. vegetation or a foreign object) than with a single lightning transient, which "
                 "leaves nothing behind once the arc is extinguished. Not a confirmed cause."
             ),
@@ -786,7 +828,7 @@ def run_reconstruction(
     )
 
     observed_facts = _observed_incident_facts(records, episodes, axis)
-    interpretation = _protection_sequence_interpretation(episodes, relationships, records)
+    interpretation = _protection_sequence_interpretation(episodes, relationships, records, axis=axis)
     hypotheses = _incident_hypotheses(episodes, relationships)
 
     # Each fault's reasoning ledger: its record's chain, completed with what

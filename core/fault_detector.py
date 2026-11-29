@@ -485,7 +485,8 @@ def _build_dead_time_event(record, energized_idx: Optional[int] = None) -> Optio
         reclose_idx = min(reclose_idx, len(record.time) - 1)
         reclose_events = [{
             'time': record.time[reclose_idx],
-            'success': _reclose_outcome_after(record, reclose_idx, default=True if source == "status" else None),
+            'success': _reclose_outcome_after(record, reclose_idx,
+                default=True if source == "status" and record.time[-1] - record.time[reclose_idx] >= 0.1 else None),
             # The whole pre-reclose part of this record IS the open-breaker
             # dead time (that's how it was recognised), so the reclose is
             # verified; the dead time itself started before the file.
@@ -919,7 +920,6 @@ def _detect_reclose_from_status(record, inception_idx):
 
     if not reclose_events:
         reclose_events = _breaker_position_reclose(record, inception_idx, failure_times)
-
     return reclose_events
 
 
@@ -950,18 +950,11 @@ def _stable_changes(samples: np.ndarray, time: np.ndarray, start_idx: int, min_h
 
 
 def _breaker_position_reclose(record, inception_idx, failure_times) -> list:
-    """A breaker contact that left its prefault position after the fault and
-    came back to it: the breaker reclosed. Reading the return to the prefault
-    state works for closed-state (52A) and open-state (52B) contacts alike,
-    and for a single pole as well as three — the waveform reading cannot see a
-    single-pole dead time, since the healthy phases stay energised.
-
-    The reclose failed when the breaker opens again, or a failure channel
-    asserts, shortly after; it is undetermined when the record ends first."""
+    """Read stable close/reopen edges with explicit 52A/52B polarity."""
     time = np.asarray(record.time, dtype=float)
     returns = []
     for ch in record.status_channels:
-        name = _normalize_status_name(ch.name)
+        name = re.sub(r"\b52\s+([AB])\b", r"52\1", _normalize_status_name(ch.name))
         tokens = set(re.split(r"[^A-Z0-9]+", name))
         # "CB CLOSE" is a close command pulse; "CB CLOSED" is the position.
         if (not tokens & _BREAKER_POSITION_TOKENS or "CLOSE" in tokens
@@ -970,24 +963,40 @@ def _breaker_position_reclose(record, inception_idx, failure_times) -> list:
         samples = np.asarray(ch.samples) != 0
         if inception_idx >= len(samples) - 1 or len(samples) != len(time):
             continue
-        changes = _stable_changes(samples, time, inception_idx)
-        if len(changes) < 2:
-            continue
-        opened, closed = changes[0], changes[1]
-        if float(time[closed] - time[opened]) < _MIN_DEAD_TIME_S:
-            continue
-        reclose_time = float(time[closed])
-        reopened = len(changes) > 2 and float(time[changes[2]]) - reclose_time < _REOPEN_WINDOW_S
-        failed = any(reclose_time - 0.05 < ft < reclose_time + _REOPEN_WINDOW_S for ft in failure_times)
-        if reopened or failed:
-            success = False
-        elif float(time[-1]) - reclose_time < _MIN_DEAD_TIME_S:
-            success = None  # the record ends before the outcome shows
+        changes = _stable_changes(samples, time, max(0, inception_idx - 1))
+        if tokens & {"52A", "CLOSED"}:
+            closed_state = True
+        elif tokens & {"52B", "OPEN"}:
+            closed_state = False
         else:
-            success = True
-        returns.append({'time': reclose_time, 'success': success, 'source': 'breaker_position'})
-    # One reclose: several contacts of one breaker return within milliseconds.
-    return sorted(returns, key=lambda e: e['time'])[:1]
+            continue
+        opened_at = max(0, inception_idx - 1) if samples[max(0, inception_idx - 1)] != closed_state else None
+        for offset, idx in enumerate(changes):
+            if samples[idx] != closed_state:
+                opened_at = idx
+                continue
+            if opened_at is None or (opened_at > 0 and time[idx] - time[opened_at] < _MIN_DEAD_TIME_S):
+                continue
+            reopen = changes[offset + 1] if offset + 1 < len(changes) else None
+            reclose_time = float(time[idx])
+            failed = ((reopen is not None and time[reopen] - reclose_time < _REOPEN_WINDOW_S)
+                      or any(reclose_time - 0.05 < ft < reclose_time + _REOPEN_WINDOW_S for ft in failure_times))
+            returns.append({"time": reclose_time, "success": False if failed else None,
+                            "source": "breaker_position", "cb_open_verified": True,
+                            "reopen_time_ms": float(time[reopen]) * 1000 if reopen is not None else None})
+            opened_at = None
+    grouped = []
+    for event in sorted(returns, key=lambda e: e["time"]):
+        if grouped and event["time"] - grouped[-1]["time"] <= 0.02:
+            group = grouped[-1]
+            reopens = [at for at in (group["reopen_time_ms"], event["reopen_time_ms"]) if at is not None]
+            group["reopen_time_ms"] = min(reopens, default=None)
+            group["time"] = event["time"]  # last pole confirms mechanical restoration
+            if event["success"] is False:
+                group["success"] = False
+        else:
+            grouped.append(event)
+    return grouped
 
 
 def _detect_cb_open_window(va, vb, vc, ia, ib, ic, time, search_start_idx, dt):

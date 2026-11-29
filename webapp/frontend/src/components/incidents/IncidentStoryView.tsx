@@ -39,6 +39,16 @@ export function SummarySection({ story, rebuilding }: { story: IncidentStory; re
         {story.headline}
       </h1>
       <p className={styles.narrative}>{story.narrative}</p>
+      {story.contexts.map((context) => (
+        <article key={context.episodeId} className={styles.context}>
+          <h2 className={styles.sectionTitle}>Gangguan #{context.number}: {context.label}</h2>
+          <p className={styles.muted}>Inferensi sementara; diperbarui mengikuti bukti tiap episode.</p>
+          <ul>{context.evidence.map((item) => <li key={item}>{item}</li>)}</ul>
+          <p><strong>Analisis berikutnya: </strong>{context.module}</p>
+          <p>{context.readiness}</p>
+          {context.kind === "line" && <Link to="/de-fl">Buka Double Ended FL</Link>}
+        </article>
+      ))}
       <div className={styles.tiles}>
         {story.tiles.map((tile) => (
           <div key={tile.label} className={styles.tile}>

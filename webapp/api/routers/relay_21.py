@@ -18,7 +18,7 @@ from ..schemas import (
     AIFaultFeatures, AIFaultResult,
 )
 from ..storage import load_analysis
-from ..ml_predict import run_ml_prediction, extract_ml_features, _digital_sequence_features
+from ..ml_predict import run_ml_prediction, extract_ml_features
 from ..fault_detection import detect_fault_presence, _is_operate_status
 from core.event_analysis import build_event_window
 from core.fault_detector import _extract_line_tag
@@ -531,13 +531,12 @@ def _extract_features_from_payload(payload: dict) -> dict:
     payload = scope_payload(payload)
     channels = payload.get("analog_channels", [])
     time = np.array(payload.get("time", []))
-    freq = float(payload.get("frequency", 50.0))
 
     empty = {
         "fault_inception_angle_deg": 0.0,
         "fault_duration_ms": 0.0,
         "prefault_load_a": 0.0,
-        "impedance_at_trip_ohm": 0.0,
+        "impedance_at_trip_ohm": None,
         "waveform_asymmetry": 0.0,
         "dc_offset": 0.0,
         "ar_result": None,
@@ -546,33 +545,29 @@ def _extract_features_from_payload(payload: dict) -> dict:
     if len(time) < 4:
         return empty
 
-    sr = 1.0 / (time[1] - time[0])
-    cycle_n = max(4, int(sr / freq))
-
-    # See _detect_active_line_tag: an external DFR CFG can record two lines
-    # side by side. Restrict the candidate search to the line with the
-    # actual fault current before picking the highest-peak phase within it —
-    # otherwise a healthy line's IA could still edge out a faulted line's IB
-    # by name-match order alone.
+    frequency = float(payload.get("frequency") or 50)
+    electrical = _compute_electrical_params(payload)
+    phase = electrical.get("reference_phase")
+    if phase is None or frequency <= 0:
+        return empty
     active_tag = _detect_active_line_tag(channels)
-
-    # Pick the phase with the highest peak current — fault may be on B or C only
-    candidates = [_find_channel(channels, [n], active_tag) for n in ["IA", "IL1", "I1", "IB", "IL2", "IC", "IL3"]]
-    candidates = [c for c in candidates if c is not None]
-    i = max(candidates, key=lambda arr: float(np.max(np.abs(arr)))) if candidates else None
-    v = _find_channel(channels, ["VA", "VAN", "UA", "VB", "VBN", "VC", "VCN"], active_tag)
+    i = _find_phase_current(channels, phase, active_tag)
     if i is None:
         return empty
 
-    pre_end = min(2 * cycle_n, len(i) // 4)
-    pre_rms = float(np.sqrt(np.mean(i[:pre_end] ** 2))) if pre_end > 1 else 0.0
-    inception_idx, _timing_source, _timing_confidence = _canonical_inception_idx(payload, time)
-    shared = extract_ml_features(payload, "21")
+    window = build_event_window(payload)
+    inception = window.inception_time_ms / 1000
+    pre = i[(time >= inception - 1 / frequency) & (time < inception)]
+    pre_rms = float(np.sqrt(np.mean(pre ** 2))) if inception - time[0] >= 1 / frequency and len(pre) >= 4 else 0.0
+    shared = extract_ml_features(payload, "21", event_window=window)
     fault_duration_ms = shared["fault_duration_ms"]
     fia_deg = shared["inception_angle_degrees"]
 
     # DC offset and asymmetry from first fault cycle
-    fw = i[inception_idx : inception_idx + cycle_n]
+    stop = inception + 1 / frequency
+    if window.clearing_time_ms is not None:
+        stop = min(stop, window.clearing_time_ms / 1000)
+    fw = i[(time >= inception) & (time < stop)]
     dc_offset, asymmetry = 0.0, 0.0
     if len(fw) > 4:
         dc_component = float(np.mean(fw))
@@ -582,252 +577,179 @@ def _extract_features_from_payload(payload: dict) -> dict:
         denom = pos + abs(neg)
         asymmetry = abs(pos - abs(neg)) / denom if denom > 0 else 0.0
 
-    # |Z| at inception
-    impedance_ohm = 0.0
-    if v is not None and inception_idx < len(v) and abs(i[inception_idx]) > 0.01:
-        impedance_ohm = float(abs(v[inception_idx] / i[inception_idx]))
-
-    # AR result from binary channels. Use the same tightened sequence logic as
-    # the ML conclusion so A/R command bits are not mistaken for breaker success.
-    digital = _digital_sequence_features(payload.get("status_channels", []), time, inception_idx)
-    ar_ok = digital.get("digital_ar_status")
-    ar_result = "successful" if ar_ok is True else ("failed" if ar_ok is False else None)
+    impedance_ohm = electrical.get("z_stable_ohm")
+    ar_result = electrical.get("ar_status")
+    if ar_result not in {"successful", "failed"}:
+        ar_result = None
 
     return {
         "fault_inception_angle_deg": round(fia_deg, 1),
         "fault_duration_ms": round(max(fault_duration_ms, 0.0), 1),
         "prefault_load_a": round(pre_rms, 2),
-        "impedance_at_trip_ohm": round(impedance_ohm, 3),
+        "impedance_at_trip_ohm": impedance_ohm,
         "waveform_asymmetry": round(asymmetry, 3),
         "dc_offset": round(dc_offset, 3),
         "ar_result": ar_result,
     }
 
 
-def _compute_electrical_params(payload: dict) -> dict:
-    """Compute extended electrical parameters for the workspace panel."""
-    payload = scope_payload(payload)
+def _episode_electrical_metrics(payload: dict, window) -> list[dict]:
+    """Measure each phase on complete cycles of each recorded fault episode."""
     channels = payload.get("analog_channels", [])
-    time = np.array(payload.get("time", []))
-    freq = float(payload.get("frequency", 50.0))
+    time = np.asarray(payload.get("time", []), dtype=float)
+    frequency = float(payload.get("frequency") or 50)
+    if (len(time) < 4 or not np.isfinite(frequency) or frequency <= 0
+            or not np.isfinite(time).all() or np.any(np.diff(time) <= 0) or not window.fault_episodes):
+        return []
+    period = 1 / frequency
+    tag = _detect_active_line_tag(channels)
+    phases = {
+        phase: (_pick_phase_channel(channels, "voltage", phase, tag),
+                _pick_phase_channel(channels, "current", phase, tag))
+        for phase in ("A", "B", "C")
+    }
+    phase_values = {
+        phase: tuple(np.asarray(ch["samples"], dtype=float) if ch is not None and
+                     len(ch["samples"]) == len(time) else None for ch in pair)
+        for phase, pair in phases.items()
+    }
+    # A later episode can start on a dead line. Use the last healthy
+    # pre-event cycle as the reference for all episodes of this recording.
+    first_start = window.fault_episodes[0]["inception_time_ms"] / 1000
+    baseline = (time >= first_start - period) & (time < first_start)
+    baseline_available = window.method != "dead_time_recording" and first_start - time[0] >= period
 
-    # See _detect_active_line_tag docstring. Without this, an external DFR
-    # recording two lines in one CFG (e.g. "IR BRINGIN 1" healthy, "IR
-    # BRINGIN 2" faulted) silently reports I peak / V sag / the whole
-    # electrical summary and PDF report for whichever line's channels
-    # happen to appear first in the CFG — regardless of which line actually
-    # faulted.
-    active_tag = _detect_active_line_tag(channels)
-
-    ia = _find_phase_current(channels, "A", active_tag)
-    ib = _find_phase_current(channels, "B", active_tag)
-    ic = _find_phase_current(channels, "C", active_tag)
-    va = _find_phase_voltage(channels, "A", active_tag)
-    vb = _find_phase_voltage(channels, "B", active_tag)
-    vc = _find_phase_voltage(channels, "C", active_tag)
-
-    result: dict = {}
-    if len(time) < 4:
-        return result
-
-    sr = 1.0 / (time[1] - time[0]) if len(time) > 1 else 1000.0
-    cycle_n = max(4, int(sr / freq))
-
-    # Use the phase with the highest peak fault current as reference — avoids
-    # misdetection when the fault is on B or C and IA barely rises.
-    available = [arr for arr in (ia, ib, ic) if arr is not None]
-    i_ref = max(available, key=lambda arr: float(np.max(np.abs(arr)))) if available else None
-
-    pre_end = min(2 * cycle_n, len(i_ref) // 4) if i_ref is not None else 0
-    extinction_idx = len(time) - 1
-
-    # Canonical inception — single source of truth shared with extract-features,
-    # locus-events, full-soe, and AI feature extraction.
-    inception_idx, timing_source, timing_confidence = _canonical_inception_idx(payload, time)
-
-    if i_ref is not None and pre_end > 1:
-        threshold = max(
-            float(np.sqrt(np.mean(i_ref[:pre_end] ** 2))),
-            np.max(np.abs(i_ref)) * 0.05,
-            0.05,
-        )
-        for idx in range(inception_idx + cycle_n, len(i_ref)):
-            start = max(0, idx - cycle_n // 2)
-            if float(np.sqrt(np.mean(i_ref[start : idx + 1] ** 2))) < threshold * 0.6:
-                extinction_idx = idx
-                break
-
-    canonical_window = build_event_window(payload)
-    phase_currents = {"A": ia, "B": ib, "C": ic}
-    phase_voltages = {"A": va, "B": vb, "C": vc}
-    fault_phases = [p for p in canonical_window.faulted_phases if p in phase_currents and phase_currents[p] is not None]
-    candidates = fault_phases or [p for p, values in phase_currents.items() if values is not None]
-    reference_end = max(inception_idx + 1, canonical_window.clearing_idx or len(time))
-    reference_phase = max(candidates, key=lambda phase: float(
-        np.max(np.abs(phase_currents[phase][inception_idx:reference_end]))
-    )) if candidates else None
-    reference_v = phase_voltages.get(reference_phase)
-    reference_i = phase_currents.get(reference_phase)
-    result["reference_phase"] = reference_phase
-    result["impedance_kind"] = "phase_apparent_uncompensated"
-    result["impedance_note"] = "Impedansi semu fasa terpilih; bukan resistansi fault atau loop tanah dengan kompensasi residual."
-    if canonical_window.clearing_idx is not None:
-        extinction_idx = canonical_window.clearing_idx
-
-    fault_slice = slice(inception_idx, min(extinction_idx + 1, len(time)))
-
-    for label, arr in [("IA", ia), ("IB", ib), ("IC", ic)]:
-        if arr is not None and len(arr) > inception_idx:
-            result[f"i_peak_{label.lower()}_a"] = round(float(np.max(np.abs(arr[fault_slice]))), 2)
-
-    if reference_v is not None and pre_end > 1:
-        v_pre_rms = float(np.sqrt(np.mean(reference_v[:pre_end] ** 2)))
-        v_fault_rms = float(np.sqrt(np.mean(reference_v[fault_slice] ** 2))) if len(reference_v) > inception_idx else v_pre_rms
-        # v_sag_pct = (1 - v_fault/v_pre) * 100 divides by v_pre_rms, so a
-        # near-zero prefault window (not just exactly zero) still blows the
-        # ratio up to an absurd magnitude (e.g. -143255%). This is a REAL
-        # recorded condition here, not sensor noise: a line captured
-        # mid-energization (breaker closing onto the line moments before the
-        # record's prefault window) legitimately has ~0V before it ramps to
-        # nominal — verified against a real Qualitrol external-DFR record
-        # where VA read ~7% of nominal for the first ~40ms then settled at
-        # the nominal ~86.4kV a few ms after inception. 7% is itself already
-        # far below any plausible pre-fault system voltage (even a deep
-        # upstream sag rarely exceeds ~50-60% dip), so use 20% of nominal
-        # phase voltage as the "this isn't a real pre-fault baseline"
-        # threshold rather than trying to guess a tighter one.
-        reference_channel = next((ch for ch in channels if ch is not None and ch.get("measurement") == "voltage"
-                                  and str(ch.get("phase", "")).upper() == reference_phase
-                                  and _extract_line_tag(ch.get("name") or "") == active_tag), None)
-        vt_primary = float((reference_channel or {}).get("ct_primary") or 0.0)
-        nominal_phase_v = (vt_primary / np.sqrt(3)) / 1000.0 if vt_primary > 0 else None  # kV, matches va's unit
-        pre_energization = nominal_phase_v is not None and v_pre_rms < nominal_phase_v * 0.2
-        if pre_energization:
-            result["v_sag_pct"] = None
-            result["v_sag_note"] = (
-                "Prefault voltage window reads near-zero relative to nominal — this record likely captures "
-                "the line being energized (breaker closing) rather than a steady pre-fault condition. "
-                "Voltage-sag percentage is not meaningful here."
-            )
-        elif v_pre_rms > 0:
-            result["v_sag_pct"] = round((1.0 - v_fault_rms / v_pre_rms) * 100, 1)
-
-    a_op = np.exp(1j * 2 * np.pi / 3)
-    a2_op = np.exp(-1j * 2 * np.pi / 3)
-
-    def rms_phasor(arr, idx, n):
-        if arr is None or idx + n > len(arr):
-            return None
-        seg = arr[idx : idx + n]
-        t_seg = np.arange(n) / sr
-        cos_ref = np.cos(2 * np.pi * freq * t_seg)
-        sin_ref = np.sin(2 * np.pi * freq * t_seg)
-        re = 2 * np.mean(seg * cos_ref)
-        im = -2 * np.mean(seg * sin_ref)
-        return complex(re, im) / np.sqrt(2)
-
-    p_i_a = rms_phasor(ia, inception_idx, cycle_n)
-    p_i_b = rms_phasor(ib, inception_idx, cycle_n)
-    p_i_c = rms_phasor(ic, inception_idx, cycle_n)
-
-    if p_i_a is not None and p_i_b is not None and p_i_c is not None:
-        i_zero = (p_i_a + p_i_b + p_i_c) / 3
-        i_pos = (p_i_a + a_op * p_i_b + a2_op * p_i_c) / 3
-        i_neg = (p_i_a + a2_op * p_i_b + a_op * p_i_c) / 3
-        result["i_pos_seq_a"] = round(abs(i_pos), 2)
-        result["i_neg_seq_a"] = round(abs(i_neg), 2)
-        result["i_zero_seq_a"] = round(abs(i_zero), 2)
-
-    if reference_v is not None and reference_i is not None:
-        win = min(cycle_n, len(reference_v) - inception_idx)
-        if win >= 4:
-            v_w = reference_v[inception_idx : inception_idx + win] * 1000.0
-            i_w = reference_i[inception_idx : inception_idx + win]
-            i_90 = np.gradient(i_w) / (2 * np.pi * freq / sr)
-            matrix = np.column_stack([i_w, i_90])
-            try:
-                coeffs, _, _, _ = np.linalg.lstsq(matrix, v_w, rcond=None)
-                r_val = float(coeffs[0])
-                x_val = float(coeffs[1])
-                result["r_at_fault_ohm"] = round(r_val, 2)
-                result["x_at_fault_ohm"] = round(x_val, 2)
-                if x_val != 0:
-                    result["rx_ratio"] = round(r_val / x_val, 3)
-                z_mag = float(np.sqrt(r_val ** 2 + x_val ** 2))
-                result["z_at_inception_ohm"] = round(z_mag, 2)
-                if z_mag > 0:
-                    result["z_angle_deg"] = round(float(np.degrees(np.arctan2(x_val, r_val))), 1)
-            except Exception:
-                pass
-
-    z_min_values = []
-    for v_phase, i_phase in ((reference_v, reference_i),):
-        if v_phase is None or i_phase is None:
+    trips = []
+    for channel in payload.get("status_channels", []):
+        if not _is_operate_status(str(channel.get("name") or "")):
             continue
-        limit = min(len(v_phase), len(i_phase), len(time))
-        if limit <= pre_end + 1:
-            continue
-        # Instantaneous V/I near zero crossings is not impedance. Evaluate
-        # complete cycles inside the first fault episode, on the selected phase.
-        for idx in range(inception_idx, min(extinction_idx, limit) - cycle_n + 1, cycle_n):
-            voltage = rms_phasor(v_phase, idx, cycle_n)
-            current = rms_phasor(i_phase, idx, cycle_n)
-            if voltage is not None and current is not None and abs(current) > 0.1:
-                z_min_values.append(float(abs(voltage * 1000 / current)))
-    if z_min_values:
-        result["z_min_ohm"] = round(float(np.min(z_min_values)), 2)
-    elif "z_at_inception_ohm" in result:
-        result["z_min_ohm"] = result["z_at_inception_ohm"]
-
-    digital = _digital_sequence_features(payload.get("status_channels", []), time, inception_idx)
-    ar_dead_ms = digital.get("digital_ar_dead_time_ms")
-    if ar_dead_ms is not None:
-        result["ar_dead_time_ms"] = ar_dead_ms
-
-    trip_time_ms = digital.get("digital_first_trip_ms")
-    trip_time_source = "soe" if trip_time_ms is not None else None
-    if trip_time_ms is None:
-        start_idx = max(0, inception_idx - 2)
-        for sch in payload.get("status_channels", []):
-            name = str(sch.get("name", "") or "")
-            if not _is_operate_status(name):
+        values = np.asarray(channel.get("samples", [])[:len(time)]) != 0
+        trips.extend(time[np.flatnonzero(~values[:-1] & values[1:]) + 1])
+    result = []
+    for episode in window.fault_episodes:
+        start = episode["inception_time_ms"] / 1000
+        clearing = episode.get("clearing_time_ms")
+        end = min(clearing / 1000, time[-1]) if clearing is not None else None
+        trip = min((at for at in trips if at >= start and (end is None or at <= end)), default=None)
+        stop = min(end, trip) if end is not None and trip is not None else end if end is not None else trip
+        segments = []
+        if stop is not None:
+            # Try a full cycle starting at +1 cycle, then +1.5 cycles.
+            # Select the later qualified cycle, closest to trip.
+            for delay in (1.5, 1.0):
+                cycle_start = start + delay * period
+                if cycle_start + period > stop + 1e-9:
+                    continue
+                mask = (time >= cycle_start) & (time < cycle_start + period)
+                if np.count_nonzero(mask) < 4:
+                    continue
+                # Interpolate onto a uniform full cycle for the DFT, including
+                # records whose sampling rate changes inside the episode.
+                lo = np.searchsorted(time, cycle_start)
+                hi = np.searchsorted(time, stop, side="left")
+                count = np.count_nonzero(mask)
+                grid = cycle_start + np.arange(count) * period / count
+                if grid[-1] > time[hi - 1] + 1e-9:
+                    continue
+                indices = slice(max(0, lo - 1), min(hi, np.searchsorted(time, grid[-1]) + 1))
+                basis = np.exp(-2j * np.pi * frequency * (grid - cycle_start))
+                segments.append((cycle_start, indices, grid, basis))
+        data = {}
+        current_phasors = {}
+        for phase, (voltage, current) in phase_values.items():
+            values = {}
+            data[phase] = values
+            if end is None or end <= start:
                 continue
-            samples = sch.get("samples", [])
-            n = min(len(samples), len(time))
-            if n == 0:
-                continue
-            prev = int(samples[start_idx - 1]) if start_idx > 0 and start_idx < n else 0
-            for idx in range(start_idx, n):
-                val = int(samples[idx])
-                if prev == 0 and val == 1:
-                    candidate_ms = float(time[idx] * 1000)
-                    trip_time_ms = candidate_ms if trip_time_ms is None else min(trip_time_ms, candidate_ms)
-                    trip_time_source = "status_edge"
+            fault = (time >= start) & (time < end)
+            if current is not None and fault.any() and np.isfinite(current[fault]).all():
+                values["i_peak_a"] = round(float(np.max(np.abs(current[fault]))), 2)
+            if voltage is not None and baseline_available and baseline.sum() >= 4 and fault.any():
+                pre_rms = float(np.sqrt(np.mean(voltage[baseline] ** 2)))
+                vt_primary = float(phases[phase][0].get("ct_primary") or 0)
+                voltage_scale = 1 if str(phases[phase][0].get("unit", "kV")).upper() == "V" else 1000
+                nominal = vt_primary / (voltage_scale * np.sqrt(3))
+                fault_rms = float(np.sqrt(np.mean(voltage[fault] ** 2)))
+                if pre_rms > max(1e-9, nominal * 0.2) and np.isfinite(fault_rms):
+                    values["v_sag_pct"] = round(max(0.0, (1 - fault_rms / pre_rms) * 100), 1)
+            impedances = []
+            for cycle_start, indices, grid, basis in segments:
+                if current is None:
                     break
-                prev = val
-    if trip_time_ms is not None:
-        result["trip_time_ms"] = round(trip_time_ms, 1)
-        result["trip_time_source"] = trip_time_source or "status_edge"
+                i = np.mean(np.interp(grid, time[indices], current[indices]) * basis)
+                if not np.isfinite(i):
+                    continue
+                current_phasors.setdefault(cycle_start, {})[phase] = i * np.sqrt(2)
+                if voltage is not None and abs(i) > 0.1:
+                    v = np.mean(np.interp(grid, time[indices], voltage[indices]) * basis)
+                    if np.isfinite(v):
+                        voltage_scale = 1 if str(phases[phase][0].get("unit", "kV")).upper() == "V" else 1000
+                        impedances.append((cycle_start, voltage_scale * v / i))
+            if impedances:
+                cycle_start, z = impedances[0]
+                values.update(z_stable_ohm=round(float(abs(z)), 2),
+                              z_min_ohm=round(float(min(abs(z) for _, z in impedances)), 2),
+                              r_at_fault_ohm=round(float(z.real), 2),
+                              x_at_fault_ohm=round(float(z.imag), 2),
+                              z_angle_deg=round(float(np.angle(z, deg=True)), 1),
+                              impedance_window_start_ms=round(cycle_start * 1000, 2))
+                if z.imag != 0:
+                    values["rx_ratio"] = round(float(z.real / z.imag), 3)
+        faulted = [phase for phase in (episode.get("faulted_phases") or []) if phase in data]
+        reference = max((phase for phase in faulted if "i_peak_a" in data[phase]),
+                        key=lambda phase: data[phase]["i_peak_a"], default=None)
+        symmetrical = {}
+        for phasors in current_phasors.values():
+            if len(phasors) != 3:
+                continue
+            ia, ib, ic = (phasors[phase] for phase in "ABC")
+            rotation = np.exp(2j * np.pi / 3)
+            symmetrical = {"i_zero_seq_a": round(float(abs(ia + ib + ic) / 3), 2),
+                           "i_pos_seq_a": round(float(abs(ia + rotation * ib + rotation**2 * ic) / 3), 2),
+                           "i_neg_seq_a": round(float(abs(ia + rotation**2 * ib + rotation * ic) / 3), 2)}
+            break
+        result.append({"episode_index": episode["episode_index"], "reference_phase": reference,
+                       "symmetrical_components": symmetrical,
+                       "inception_time_ms": episode["inception_time_ms"], "trip_time_ms": trip * 1000 if trip is not None else None,
+                       "clearing_time_ms": clearing, "phases": data})
+    return result
 
-    result["fault_duration_ms"] = round((time[extinction_idx] - time[inception_idx]) * 1000, 1)
-    result["inception_time_ms"] = round(float(time[inception_idx]) * 1000, 1)
-    result["timing_source"] = timing_source
-    result["timing_confidence"] = round(timing_confidence, 3)
 
-    # Shared no-fault gate: if no real fault is present, the fault-window
-    # parameters above are computed from load V/I and are misleading. Flag it
-    # and blank them so the UI and PDF render a clean "no fault" state instead.
+def _compute_electrical_params(payload: dict) -> dict:
+    """Expose episode measurements with first-episode fields for existing panels."""
+    payload = scope_payload(payload)
+    window = build_event_window(payload)
     det = detect_fault_presence(payload)
     if det.no_fault:
         return {
             "no_fault": True,
             "no_fault_reasons": det.reasons,
             "peak_to_prefault_ratio": det.peak_to_prefault_ratio,
-            "voltage_sag_pu": det.voltage_sag_pu,
             "i0_i1_ratio": det.i0_i1_ratio,
             "i2_i1_ratio": det.i2_i1_ratio,
         }
-    result["no_fault"] = False
+    episodes = _episode_electrical_metrics(payload, window)
+    sequence = window.sequence or {}
+    attempts = sequence.get("reclose_attempts") or []
+    result = {"no_fault": False, "episodes": episodes, "reclose_attempts": attempts,
+              "timing_source": window.method, "timing_confidence": round(window.confidence, 3),
+              "ar_status": sequence.get("restoration_outcome"),
+              "impedance_kind": "phase_apparent_uncompensated",
+              "impedance_note": "Impedansi semu fasa. Evaluasi loop tanah memerlukan kompensasi residual."}
+    if not episodes:
+        return result
+    first = episodes[0]
+    phase = first["reference_phase"]
+    result.update(first["phases"].get(phase, {}))
+    result.update(first["symmetrical_components"])
+    result.update(reference_phase=phase, inception_time_ms=first["inception_time_ms"],
+                  trip_time_ms=first["trip_time_ms"], fault_duration_ms=window.fault_duration_ms,
+                  ar_dead_time_ms=attempts[0]["dead_time_ms"] if attempts else None)
+    if first["trip_time_ms"] is not None:
+        result["trip_time_source"] = "soe"
+    for name, metrics in first["phases"].items():
+        if "i_peak_a" in metrics:
+            result[f"i_peak_i{name.lower()}_a"] = metrics["i_peak_a"]
     return result
 
 

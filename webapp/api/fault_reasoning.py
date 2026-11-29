@@ -1129,17 +1129,13 @@ def _trip_and_reclose(ctx: _Context, trip: Optional[dict[str, Any]], path: dict[
         off = next((t for t in ch.off_ms if t > on), None)
         evidence.append(f"{ch.name} {_ms(on - ctx.t0)}" + (f" → {_ms(off - ctx.t0)} ms." if off is not None else " ms."))
 
-    reclose = None
-    if ctx.window is not None:
-        verified = [e for e in (ctx.window.reclose_events or []) if e.get("cb_open_verified", True) is not False]
-        reclose = verified[-1] if verified else None
+    sequence = ctx.window.sequence if ctx.window else {}
+    attempts = sequence.get("reclose_attempts") or []
+    reclose = attempts[0] if attempts else None
+    outcome = {"successful": True, "failed": False}.get(reclose["outcome"]) if reclose else None
     dead_time_s = None
-    if reclose and isinstance(reclose.get("time"), (int, float)):
-        close_ms = float(reclose["time"]) * 1000.0
-        opened = _breaker_open_ms(ctx)
-        start = opened if opened is not None else ctx.summary.get("fault_clearing_ms")
-        if isinstance(start, (int, float)) and close_ms > start:
-            dead_time_s = (close_ms - float(start)) / 1000.0
+    if reclose and reclose["dead_time_ms"] is not None:
+        dead_time_s = reclose["dead_time_ms"] / 1000
         rules.append("F6.4")
     breaker_lines = _breaker_lines(ctx)
     evidence += breaker_lines
@@ -1152,7 +1148,6 @@ def _trip_and_reclose(ctx: _Context, trip: Optional[dict[str, Any]], path: dict[
     if ar_mode:
         title += f", {ar_mode}"
     if reclose:
-        outcome = reclose.get("success")
         rules.append("F6.5")
         if outcome is True:
             title += ", reclose berhasil" + (f" setelah {_num(dead_time_s)} s" if dead_time_s else "")
@@ -1197,7 +1192,7 @@ def _trip_and_reclose(ctx: _Context, trip: Optional[dict[str, Any]], path: dict[
         "trip_mode": "3P" if three_pole else ("1P" if len(poles) == 1 else ("poles" if poles else None)),
         "poles": [p for p in _ORDER if p in poles],
         "ar_mode": ar_mode,
-        "reclose_success": reclose.get("success") if reclose else None,
+        "reclose_success": outcome,
         "dead_time_s": round(dead_time_s, 3) if dead_time_s else None,
         "sequence": ctx.window.sequence if ctx.window else {},
     }

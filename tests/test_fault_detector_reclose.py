@@ -32,7 +32,7 @@ def _closed_contact(open_s: float, close_s: float | None, reopen_s: float | None
     return samples
 
 
-def test_a_closed_contact_coming_back_is_a_successful_reclose():
+def test_last_pole_confirms_mechanical_close_without_reclaim():
     record = _record(
         ("CB Closed C ph", _closed_contact(0.553, 1.588)),
         ("L3 Status 52A T", _closed_contact(0.551, 1.583)),
@@ -41,8 +41,8 @@ def test_a_closed_contact_coming_back_is_a_successful_reclose():
     )
     events = _detect_reclose_from_status(record, FAULT)
     assert len(events) == 1
-    assert abs(events[0]["time"] - 1.583) < 1e-3  # the first contact back
-    assert events[0]["success"] is True
+    assert abs(events[0]["time"] - 1.588) < 1e-3  # the last contact back
+    assert events[0]["success"] is None
     assert events[0]["source"] == "breaker_position"
 
 
@@ -50,7 +50,7 @@ def test_an_open_state_contact_reads_the_same_way():
     samples = np.zeros(N, dtype=int)
     samples[int(0.55 * SR):int(1.55 * SR)] = 1  # 52B: 1 while open
     events = _detect_reclose_from_status(_record(("PMT 52B R", samples)), FAULT)
-    assert abs(events[0]["time"] - 1.55) < 1e-3 and events[0]["success"] is True
+    assert abs(events[0]["time"] - 1.55) < 1e-3 and events[0]["success"] is None
 
 
 def test_the_breaker_opening_again_is_a_failed_reclose():

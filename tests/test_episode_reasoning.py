@@ -48,9 +48,9 @@ def test_the_reclose_captured_in_its_own_file_completes_the_trip_row(service):
     assert rows["phases"]["title"].startswith("S-T")
     assert rows["trip_path"]["title"] == "Z1, seketika"
     trip_reclose = rows["trip_reclose"]
-    assert "reclose berhasil setelah" in trip_reclose["title"]
+    assert "reclose terekam, reclaim belum terverifikasi" in trip_reclose["title"]
     assert trip_reclose["title"].endswith(")")  # names the reclose record
-    assert {"F6.4", "F6.5"} <= set(trip_reclose["rules"])
+    assert "F6.5" in trip_reclose["rules"]
     assert rows["cause"]["label"] == "Penyebab"
     assert rows["cause"]["confidence"] == "ai"
     assert "other_end" not in rows
@@ -67,7 +67,7 @@ def test_the_far_end_adds_its_own_reading_of_the_fault(service):
     far = next(row for row in ledger["rows"] if row["key"] == "other_end")
     assert far["title"].startswith("GI FAR: fasa S-T")
     assert "Fasa sama di kedua ujung." in far["evidence"]
-    assert any(line.startswith("Reclose berhasil setelah dead time") for line in far["evidence"])
+    assert any(line.startswith("Reclose terekam, reclaim belum terverifikasi") for line in far["evidence"])
     assert "Jam perekam diselaraskan pada awal gangguan (koreksi −7 jam, +20 ms)." in far["evidence"]
     assert "F7.3" in far["rules"]
     # The ledger's fault record is this end's, not the far end's.

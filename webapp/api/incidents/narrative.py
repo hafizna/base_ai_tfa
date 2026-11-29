@@ -44,7 +44,12 @@ def _episode_sentence(episode: FaultEpisode, index: int) -> str:
     facts = episode.observed_facts or {}
     reclose_txt = ""
     dead_time = facts.get("reclose_dead_time_s")
-    after_dead_time = f" after a {dead_time:.1f} s dead time" if isinstance(dead_time, (int, float)) else ""
+    after_dead_time = ""
+    if isinstance(dead_time, (int, float)):
+        if facts.get("reclose_dead_time_source") == "clearing_to_return_estimate":
+            after_dead_time = f" about {dead_time:.1f} s after clearing"
+        else:
+            after_dead_time = f" after a {dead_time:.1f} s dead time"
     if episode.reclose_outcome == "successful":
         reclose_txt = f" Reclose was successful{after_dead_time}."
     elif episode.reclose_outcome == "failed":
@@ -99,6 +104,7 @@ _PHYSICAL_CAUSE_PATTERN_TYPES = {
     "RECURRING_SAME_SIGNATURE",
     "FAILED_RECLOSE_INDICATES_PERMANENT_FAULT",
     "REFAULT_AFTER_SUCCESSFUL_RECLOSE",
+    "REFAULT_AFTER_RECLOSE",
 }
 
 # Per-record cause labels (core/ml_predict vocabulary) that the above pattern
@@ -182,10 +188,8 @@ def build_narrative(
         refaulted = [e for e in episodes if e.relationship_to_previous == "REFAULT_AFTER_RECLOSE"]
         if refaulted:
             lines.append(
-                "The line was reclosed successfully but faulted again within seconds, so the cause of the first "
-                "fault did not go away at the trip. A fault that comes back this quickly is more consistent with "
-                "something still near the conductor than with a one-off transient — a pattern-based reading, not a "
-                "confirmed conclusion."
+                "The line re-energized and faulted again within seconds. A persistent contact near the "
+                "conductor is one possible explanation for that sequence."
             )
         elif evolving:
             lines.append(

@@ -31,6 +31,7 @@ _PLN = {"A": "R", "B": "S", "C": "T"}
 _ORDER = ("A", "B", "C")
 
 _PATTERN_TITLES = {
+    "REFAULT_AFTER_RECLOSE": "Gangguan berulang setelah reclose",
     "REFAULT_AFTER_SUCCESSFUL_RECLOSE": "Gangguan berulang setelah reclose berhasil: indikasi kontak fisik",
     "FAILED_RECLOSE_INDICATES_PERMANENT_FAULT": "Reclose gagal: indikasi gangguan permanen",
     "ESCALATING_PHASE_INVOLVEMENT": "Fasa terganggu bertambah: indikasi kontak fisik yang meluas",
@@ -92,10 +93,6 @@ def _reclose_row(row: dict[str, Any], episode: FaultEpisode, records_by_id: dict
     outcome = episode.reclose_outcome
     if (row.get("value") or {}).get("reclose_success") is not None:
         return row
-    if outcome is None:
-        row = copy.deepcopy(row)
-        row["title"] = row["title"].replace("reclose tidak terekam di rekaman ini", "tidak ada reclose yang terekam di insiden ini")
-        return row
     other_ids = {rid for o in facts.get("other_recorders") or [] for rid in o["member_record_ids"]}
     capture = next(
         (records_by_id[rid] for rid in episode.member_record_ids
@@ -104,16 +101,20 @@ def _reclose_row(row: dict[str, Any], episode: FaultEpisode, records_by_id: dict
         None,
     )
     row = copy.deepcopy(row)
+    if outcome is None and capture is None:
+        row["title"] = row["title"].replace("reclose tidak terekam di rekaman ini", "tidak ada reclose yang terekam di insiden ini")
+        return row
     mode = row["title"].split(";")[0].split(", reclose")[0]
     dead = facts.get("reclose_dead_time_s")
     after = f" setelah {_num(dead)} s" if isinstance(dead, (int, float)) else ""
     where = f" (rekaman {_name(capture)})" if capture is not None else ""
-    row["title"] = f"{mode}, reclose {'berhasil' if outcome == 'successful' else 'gagal'}{after}{where}"
+    status = {"successful": "berhasil", "failed": "gagal"}.get(outcome, "terekam, reclaim belum terverifikasi")
+    row["title"] = f"{mode}, reclose {status}{after if outcome else ''}{where}"
     if capture is not None:
         row["evidence"] = [
             f"Reclose terekam di {_name(capture)}: rekaman dimulai saat PMT terbuka dan menangkap PMT menutup."
         ] + row["evidence"]
-    row["rules"] = sorted(set(row["rules"]) | {"F6.4", "F6.5"}, key=_rule_order)
+    row["rules"] = sorted(set(row["rules"]) | {"F6.5"}, key=_rule_order)
     return row
 
 
@@ -169,6 +170,8 @@ def _other_end_rows(episode: FaultEpisode, records_by_id: dict[str, IncidentReco
                      "pemetaan kanal teleproteksi."],
                     ["F5.4", "F7.3"], "flag",
                 ))
+        if other.get("reclose_observed") and not other.get("reclose_outcome"):
+            evidence.append("Reclose terekam, reclaim belum terverifikasi.")
         if other.get("reclose_outcome"):
             dead = other.get("reclose_dead_time_s")
             evidence.append(

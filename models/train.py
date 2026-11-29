@@ -65,7 +65,7 @@ from models.feature_schema import (
 # ── Tier 1 rule check (must stay in sync with rules.py) ─────────────────────
 
 def is_tier1_handled(row) -> bool:
-    """Return True if a Tier 1 rule fires — exclude from Tier 2 training."""
+    """Exclude cause/measurement rules, not recorded-context rules."""
     from models.rules import apply_rules
     values = {k: v for k, v in dict(row).items() if not (isinstance(v, float) and np.isnan(v))}
     for key in ("reclose_successful", "ct_anomaly_detected", "soe_phase_mismatch"):
@@ -74,7 +74,8 @@ def is_tier1_handled(row) -> bool:
             values[key] = True
         elif value in ("False", "false"):
             values[key] = False
-    return apply_rules(values) is not None
+    rule = apply_rules(values)
+    return rule is not None and rule.scope != "context"
 
 
 

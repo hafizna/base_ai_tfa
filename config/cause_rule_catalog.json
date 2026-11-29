@@ -1,0 +1,11 @@
+{
+  "version": "v3.scope-audit-2026-10",
+  "physical_cause_accuracy_evaluated": false,
+  "rules": [
+    {"id": "ct_measurement_anomaly", "scope": "cause", "interpretation": "diagnostic_hypothesis", "limitation": "CT/measurement warning is not verified field equipment damage.", "case_ids": ["ct_warning", "ct_absent"]},
+    {"id": "fault_on_reclose_phase_change", "scope": "context", "interpretation": "review_episode_phase_evolution", "limitation": "Aggregated phases/repetition cannot establish conductor or tower damage.", "case_ids": ["repetition_not_mechanical", "diagnostic_not_masked_by_context", "successful_recovery"]},
+    {"id": "soe_waveform_phase_mismatch", "scope": "cause", "interpretation": "diagnostic_hypothesis", "limitation": "Contradictory phase evidence needs mapping/measurement review, not a confirmed physical cause.", "case_ids": ["phase_mismatch", "diagnostic_not_masked_by_context", "matching_phases"]},
+    {"id": "three_pole_failed_reclose", "scope": "context", "interpretation": "recorded_recovery_outcome", "limitation": "Three-pole opening is not three-phase fault or physical-cause proof.", "case_ids": ["three_pole_failed", "near_zero_failed"]},
+    {"id": "explicit_failed_reclose", "scope": "context", "interpretation": "recorded_recovery_outcome", "limitation": "Failed recovery does not identify the cause or prove permanent damage.", "case_ids": ["single_pole_failed", "successful_recovery", "near_zero_failed"]}
+  ]
+}

@@ -130,3 +130,16 @@ def test_fmt_peak_is_compact():
     assert _fmt_peak(200) == "200"
     assert _fmt_peak(27000) == "27k"
     assert _fmt_peak(1.5) == "1.5"
+
+
+def test_report_keeps_overview_and_post_reclose_detail_in_one_block():
+    from reportlab.platypus import Image, Paragraph
+    from tests.test_single_record_context import full_reclose_refault_payload
+    from webapp.api.routers.report import _build_analog_time_diagram_section, _build_styles
+
+    payload = full_reclose_refault_payload()
+    (block,) = _build_analog_time_diagram_section(_build_styles(), "SECTION 1", payload, "21")
+    assert sum(isinstance(item, Image) for item in block._content) == 2
+    captions = [item.getPlainText() for item in block._content if isinstance(item, Paragraph)]
+    assert any("Skala waktu dan amplitudo" in caption for caption in captions)
+    assert any("jingga untuk CB close" in caption for caption in captions)

@@ -35,7 +35,6 @@ if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
 from models.predict import _augment_row_with_soe_context  # noqa: E402
-from models.rules import apply_rules  # noqa: E402
 from core.current_anomaly import detect_ct_measurement_anomaly  # noqa: E402
 from .fault_detection import detect_fault_presence, _is_operate_status  # noqa: E402
 from core.event_analysis import build_event_window  # noqa: E402
@@ -514,7 +513,8 @@ def _is_ar_status_name(name: str) -> bool:
     )
 
 
-def _digital_sequence_features(status_channels: list, time: np.ndarray, inception_idx: int) -> dict:
+def _digital_sequence_features(status_channels: list, time: np.ndarray, inception_idx: int,
+                               fault_window_end_ms: Optional[float] = None) -> dict:
     start_idx = max(0, inception_idx - 2)
     trip_phases: dict[str, float] = {}
     cb_open_phases: dict[str, float] = {}
@@ -673,6 +673,17 @@ def _digital_sequence_features(status_channels: list, time: np.ndarray, inceptio
             ):
                 explicit_success_seen = True
 
+    if fault_window_end_ms is not None:
+        # Later final-trip phases are separate operations, not the first trip.
+        trip_phases = {p: t for p, t in trip_phases.items() if t <= fault_window_end_ms}
+        cb_open_phases = {p: t for p, t in cb_open_phases.items() if t <= fault_window_end_ms}
+        cb_contact_open_phases = {p: t for p, t in cb_contact_open_phases.items() if t <= fault_window_end_ms}
+        cb_close_phases = {p: t for p, t in cb_close_phases.items() if p in cb_open_phases}
+        cb_contact_close_phases = {p: t for p, t in cb_contact_close_phases.items() if p in cb_contact_open_phases}
+        startup_phases = {p: t for p, t in startup_phases.items() if t <= fault_window_end_ms}
+        fault_phases = {p: t for p, t in fault_phases.items() if t <= fault_window_end_ms}
+        zone_times = {z: t for z, t in zone_times.items() if t <= fault_window_end_ms}
+
     def sorted_phases(data: dict[str, float]) -> list[str]:
         return sorted(data.keys(), key=lambda ph: data[ph])
 
@@ -776,19 +787,30 @@ def extract_ml_features(payload: dict, relay_type: str = "21", *, event_window=N
     vc = _find_ch(channels, ["VC", "VCN", "UC"], preferred_tag)
 
     phase_currents = [(ia, "A"), (ib, "B"), (ic, "C")]
+    window = event_window if event_window is not None else build_event_window(payload)
+    score_start = window.inception_idx if window.inception_idx is not None else 0
+    score_end = window.clearing_idx + 1 if window.clearing_idx is not None else score_start + cycle_n
+    available_fault_phases = {phase for arr, phase in phase_currents if arr is not None
+                              and phase in window.faulted_phases}
     scored_currents = []
     for arr, phase in phase_currents:
         if arr is None or len(arr) < 4:
             continue
+        if available_fault_phases and phase not in available_fault_phases:
+            continue
         pre_n = min(2 * cycle_n, len(arr) // 4)
         pre = float(np.sqrt(np.mean(arr[:pre_n] ** 2))) if pre_n > 1 else 0.0
-        peak = float(np.max(np.abs(arr)))
+        segment = arr[score_start:min(max(score_start + 1, score_end), len(arr))]
+        if not len(segment):
+            continue
+        peak = float(np.max(np.abs(segment)))
         scored_currents.append((peak / max(pre, 1.0), peak, arr, phase))
 
     if not scored_currents:
         return _empty_features()
 
     _, _, i_primary, primary_phase = max(scored_currents, key=lambda item: (item[0], item[1]))
+    score_end = min(max(score_start + 1, score_end), len(i_primary))
     v_primary = {"A": va, "B": vb, "C": vc}.get(primary_phase)
     if v_primary is None:
         v_primary = va if va is not None else (vb if vb is not None else vc)
@@ -798,8 +820,7 @@ def extract_ml_features(payload: dict, relay_type: str = "21", *, event_window=N
     # so AI feature extraction never disagrees with what the UI marks as inception. ---
     pre_end = min(2 * cycle_n, len(i_primary) // 4)
     pre_rms = float(np.sqrt(np.mean(i_primary[:pre_end] ** 2))) if pre_end > 1 else 0.0
-    threshold = max(pre_rms, np.max(np.abs(i_primary)) * 0.05, 0.05)
-    window = event_window if event_window is not None else build_event_window(payload)
+    threshold = max(pre_rms, np.max(np.abs(i_primary[score_start:score_end])) * 0.05, 0.05)
     if window.inception_idx is not None and window.inception_idx < len(i_primary):
         inception_idx = window.inception_idx
     else:
@@ -901,19 +922,20 @@ def extract_ml_features(payload: dict, relay_type: str = "21", *, event_window=N
     # ~1.0–1.4 on steady load, ≫2 on a real fault. Used by the no-fault gate.
     peak_to_prefault_ratio = float(np.max(np.abs(i_primary)) / pre_rms) if pre_rms > 0 else 0.0
 
-    digital = _digital_sequence_features(status_channels, time, inception_idx)
+    phase_cutoff = (window.clearing_time_ms + 1000 / freq) if window.clearing_time_ms is not None else None
+    digital = _digital_sequence_features(status_channels, time, inception_idx, fault_window_end_ms=phase_cutoff)
 
     # AR result — trust only the tightened detection in _digital_sequence_features.
     # The previous fallback (any AR-named channel containing a `1` ⇒ success) was
     # firing on AR CLOSE command / AR-ready / CB-position channels that are already
     # HIGH before fault inception (or polarity-inverted), producing false "berhasil"
     # verdicts even when the breaker never physically reclosed.
-    ar_result = digital.get("digital_ar_status")
-    # Position return confirms the close happened, not that restoration held.
-    # The canonical detector also sees a reopen or SOTF/TOR after the close.
-    if any(e.get("success") is False and e.get("cb_open_verified") is not False for e in window.reclose_events):
-        ar_result = False
-        digital["digital_ar_status"] = False
+    sequence = window.sequence or {}
+    ar_result = {"successful": True, "failed": False}.get(sequence.get("restoration_outcome"))
+    digital["digital_ar_status"] = ar_result
+    attempts = sequence.get("reclose_attempts") or []
+    digital["digital_ar_dead_time_ms"] = attempts[0]["dead_time_ms"] if attempts else None
+    digital["digital_ar_attempted"] = bool(attempts)
 
     # Ground fault detection (I0 > 20% of I1)
     is_ground = i0_i1_ratio > 0.2
@@ -1005,6 +1027,9 @@ def extract_ml_features(payload: dict, relay_type: str = "21", *, event_window=N
         "fault_duration_ms": round(max(fault_duration_ms, 0.0), 1),
         "fault_count": max(1, len(window.fault_episodes)),
         "peak_fault_current_a": round(peak_fault_current_a, 2),
+        "primary_current_phase": primary_phase,
+        "feature_window_start_ms": float(time[inception_idx] * 1000),
+        "feature_window_end_ms": float(time[extinction_idx] * 1000),
         "di_dt_max": round(di_dt_max, 2),
         "i0_i1_ratio": round(i0_i1_ratio, 3),
         "thd_percent": round(thd_percent, 2),
@@ -1124,7 +1149,8 @@ def _build_narrative_evidence(row: dict, ranking: list, pred: str, confidence: f
     if peak_a > 0:
         fault_clauses.append(f"kenaikan arus puncak mencapai {peak_a:.2f} A")
     if sag_pct > 0:
-        fault_clauses.append(f"penurunan tegangan (voltage sag) sebesar {sag_pct:.1f}%")
+        sag_phase = f" fasa {row['report_sag_phase']}" if row.get("report_sag_phase") else ""
+        fault_clauses.append(f"penurunan tegangan (voltage sag){sag_phase} sebesar {sag_pct:.1f}%")
 
     fault_sentence = f"Terdeteksi Gangguan Fasa {phases_label} ({type_name})"
     if fault_clauses:
@@ -1206,7 +1232,7 @@ def _build_narrative_evidence(row: dict, ranking: list, pred: str, confidence: f
     ar_suffix = f" ({'; '.join(parts)})" if parts else ""
 
     if ar_ok is True:
-        evidence.append(_ev(f"Auto Reclose (AR) berhasil — pemulihan bertahan selama interval yang terekam{ar_suffix}; ini tidak memastikan penyebab fisik.", "notable", kind="physics"))
+        evidence.append(_ev(f"Auto Reclose (AR) berhasil — PMT tetap tertutup selama waktu reclaim{ar_suffix}; ini tidak memastikan penyebab fisik.", "notable", kind="physics"))
     elif ar_ok is False:
         evidence.append(_ev(f"Auto Reclose (AR) gagal — pemulihan tidak bertahan pada percobaan yang terekam{ar_suffix}; diagnosis penyebab tetap terpisah.", "notable", kind="physics"))
     elif ar_attempted and cb_open_phases and not cb_close_phases:
@@ -1215,6 +1241,8 @@ def _build_narrative_evidence(row: dict, ranking: list, pred: str, confidence: f
             "tetapi kontak PMT menutup kembali tidak terekam dalam durasi file; status keberhasilan AR belum dapat dipastikan dari rekaman ini.",
             "info", kind="physics",
         ))
+    elif ar_attempted:
+        evidence.append(_ev(f"Hasil Auto Reclose belum terverifikasi sampai waktu reclaim{ar_suffix}.", "info", kind="physics"))
     else:
         evidence.append(_ev("Status Auto Reclose (AR) tidak teridentifikasi dari rekaman digital.", "info", kind="physics"))
 
@@ -1289,8 +1317,9 @@ def _no_fault_gate(payload: dict) -> Optional[dict]:
 
 
 def _reclose_capture_gate(payload: dict) -> Optional[dict]:
-    """A record that starts during breaker dead time holds no fault — only the
-    reclose of a fault recorded in an earlier file. Classifying it would
+    """A record starting during dead time lacks the original healthy baseline.
+    It can contain a new fault on a still-energized pole, but classifying it as
+    the original inception would
     read energization inrush as a fault signature (seen on the 21/08/2023
     Bringin-Mojosongo reclose record, which scored 92% for a cause). The
     cause belongs to the inception record; in an incident this record is the
@@ -1298,8 +1327,7 @@ def _reclose_capture_gate(payload: dict) -> Optional[dict]:
     window = build_event_window(payload)
     if window.method != "dead_time_recording":
         return None
-    events = window.reclose_events or []
-    success = events[-1].get("success") if events else None
+    success = {"successful": True, "failed": False}.get(window.sequence.get("restoration_outcome"))
     outcome_txt = {True: "berhasil", False: "gagal"}.get(success, "hasilnya tidak dapat dipastikan dari rekaman ini")
     evidence = [
         _ev(
@@ -1314,6 +1342,11 @@ def _reclose_capture_gate(payload: dict) -> Optional[dict]:
             "notable", kind="physics",
         ),
     ]
+    if window.fault_episodes:
+        evidence.append(_ev(
+            f"{len(window.fault_episodes)} episode tambahan memiliki bukti waveform/proteksi dalam capture ini. "
+            "Timing episode tersebut dipertahankan; penyebab fisik ditahan karena referensi sebelum gangguan awal tidak lengkap.",
+            "notable", kind="context"))
     return {
         "fault_type": "none",
         "cause_ranking": [],
@@ -1394,16 +1427,27 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
         **meta,
         "timing_source": _timing_window.method,
         "timing_confidence": round(_timing_window.confidence, 3),
+        "feature_measurement_scope": {"current_phase": row.get("primary_current_phase"),
+            "start_ms": row.get("feature_window_start_ms"), "end_ms": row.get("feature_window_end_ms"),
+            "digital_phase_scope": "first_fault_episode", "reclose_scope": "recorded_sequence"},
     }
 
     # ------------------------------------------------------------------
     # Tier 1 — deterministic rules
     # ------------------------------------------------------------------
-    tier1 = apply_rules(row)
-    if tier1 is not None and tier1.scope == "context":
-        meta["context_rule"] = {"fired": True, "scope": "context", "rule_name": tier1.rule_name,
-            "label": "Hasil pemulihan / urutan gangguan", "confidence": tier1.confidence,
-            "confidence_kind": "rule_heuristic", "evidence": tier1.evidence}
+    from models.rules import RULES_VERSION, RULES_SHA256, evaluate_rules, select_rule
+    rule_matches = evaluate_rules(row)
+    tier1 = select_rule(rule_matches)
+    meta["rule_audit"] = {"version": RULES_VERSION, "fingerprint": RULES_SHA256,
+        "selected_rule": tier1.rule_name if tier1 else None,
+        "physical_cause_confirmed": False, "matches": [{"rule_name": rule.rule_name, "scope": rule.scope,
+            "label": rule.label, "confidence": rule.confidence, "confidence_kind": "rule_heuristic",
+            "evidence": rule.evidence} for rule in rule_matches]}
+    context_rule = next((rule for rule in rule_matches if rule.scope == "context"), None)
+    if context_rule is not None:
+        meta["context_rule"] = {"fired": True, "scope": "context", "rule_name": context_rule.rule_name,
+            "label": "Hasil pemulihan / urutan gangguan", "confidence": context_rule.confidence,
+            "confidence_kind": "rule_heuristic", "evidence": context_rule.evidence}
     if tier1 is not None and tier1.scope != "context":
         # Translate rule label back to the cause_ranking format the UI uses.
         # Some Tier 1 rules emit labels that do not map cleanly to the 7-class
@@ -1418,10 +1462,8 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
         ranking: list[dict] = []
         if cause_key is not None:
             ranking.append({"cause": cause_key, "label": _LABEL_MAP.get(cause_key, tier1.label), "confidence": round(float(tier1.confidence), 3)})
-            for k, v in _LABEL_MAP.items():
-                if k == cause_key:
-                    continue
-                ranking.append({"cause": k, "label": v, "confidence": round((1.0 - tier1.confidence) / max(len(_LABEL_MAP) - 1, 1), 3)})
+            # A heuristic rule scores its own hypothesis only. Other classes
+            # were not evaluated; do not fabricate uniform probabilities.
         # A failed reclose identifies the sequence/outcome, not a physical
         # cause. Leave cause probabilities absent instead of inventing them.
 
@@ -1446,6 +1488,7 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
             "evidence": evidence,
             "tier1": {
                 "fired": True,
+                "scope": tier1.scope,
                 "rule_name": tier1.rule_name,
                 "label": tier1.label,
                 "confidence": float(tier1.confidence),
@@ -1531,7 +1574,17 @@ def _run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
     top_class = ranking[0]["cause"] if ranking else pred
     fault_type = "transient" if top_class in _TRANSIENT else "permanent"
 
-    evidence = _build_narrative_evidence(row, ranking, pred, confidence, margin)
+    evidence_row = row
+    if relay_type in {"21", "LINE"}:
+        from .routers.relay_21 import _episode_electrical_metrics
+
+        episodes = _episode_electrical_metrics(payload, _timing_window)
+        first = episodes[0] if episodes else {}
+        phase = first.get("reference_phase")
+        metrics = first.get("phases", {}).get(phase, {})
+        evidence_row = {**row, "report_sag_phase": phase,
+                        "voltage_sag_depth_pu": metrics.get("v_sag_pct", 0) / 100}
+    evidence = _build_narrative_evidence(evidence_row, ranking, pred, confidence, margin)
 
     raw_dict = {cls: round(float(p), 4) for cls, p in zip(classes, raw_proba)}
     cal_dict = {cls: round(float(p), 4) for cls, p in zip(classes, calibrated_proba)}
@@ -1566,7 +1619,8 @@ def run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
     context_rule = (result.get("meta") or {}).pop("context_rule", None)
     if context_rule:
         context["rule"] = context_rule
-        result["tier1"] = context_rule
+        if not (result.get("tier1") or {}).get("fired"):
+            result["tier1"] = context_rule
         result.setdefault("evidence", []).append(_ev(context_rule["evidence"], "notable", kind="context"))
     result["event_context"] = context
     result["episode_signatures"] = episode_signatures(line_payload, window)
@@ -1576,8 +1630,9 @@ def run_ml_prediction(payload: dict, relay_type: str = "21") -> dict:
     result["cause_assessment"] = {
         "status": "unavailable" if not ranking else "insufficient_evidence" if top < 0.5 and margin < 0.1 else "hypothesis",
         "confirmed": False, "requires_review": True,
-        "confidence_kind": "rule_heuristic" if (result.get("tier1") or {}).get("fired") and not context_rule else "model_score",
-        "evidence_scope": "first_episode_waveform_and_legacy_record_features",
+        "confidence_kind": "rule_heuristic" if (result.get("tier1") or {}).get("fired") and (result.get("tier1") or {}).get("scope") != "context" else "model_score",
+        "evidence_scope": "deterministic_feature_rules" if (result.get("tier1") or {}).get("fired")
+            and (result.get("tier1") or {}).get("scope") != "context" else "first_episode_waveform_and_legacy_record_features",
         "legacy_context_features_used": [name for name in (result.get("feature_vector_used") or {})
                                          if name in {"reclose_enc", "trip_type_enc", "fault_count", "zone_enc"}],
         "additional_episodes_evaluated_by_model": False,

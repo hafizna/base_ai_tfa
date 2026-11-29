@@ -76,38 +76,8 @@ def _fundamental_phasor(seg: np.ndarray) -> complex:
 
 
 def _is_operate_status(name: str) -> bool:
-    """True for a protection operate/trip bit, excluding standing-status bits.
-
-    Standing bits (.On/.Valid/.Ready/_OK/Pkp/Alarm/etc.) are HIGH in normal
-    service or are mere pickups that reset themselves; they must not count as
-    "protection operated".
-    """
-    import re
-    nm = name.upper()
-    is_operate = (
-        re.search(r"(?:^|[._\s])OP(?:[._\s]|$)", nm) is not None
-        or "TRIP" in nm
-        # NR/NARI PCS900 convention abbreviates "Trip" to "Trp" and appends
-        # the phase letter with no separator (CB1.TrpA/TrpB/TrpC) — already
-        # recognized by core/fault_detector.py and core/protection_router.py
-        # ('TRPA' in name_upper etc.) but this webapp-side operate-status
-        # gate never picked it up, so a real single-pole trip on this
-        # vendor's records fell through to the noisier waveform-threshold
-        # phase-detection path entirely (see ml_predict.py's
-        # _phase_from_status_name TRP{phase} pattern for the other half of
-        # this fix).
-        or re.search(r"\bTRP[ABC]?\b", nm) is not None
-        or "OP_PROT" in nm.replace(" ", "")
-    )
-    is_standing = any(
-        tok in nm for tok in (".ON", ".OFF", ".VALID", ".READY", ".BLOCKED",
-                              "_OK", "PKP", "PICKUP", "PICK UP", "ALM", "ALARM",
-                              "MODE", "SWITCH", "HEALTHY", "INPROG", "ACTIVE",
-                              "SYNC", "GPS", "IRIG", "CLOCK", "TIME", "COMM",
-                              "CHANNEL", "TELE", "PLCC", "TRIP CIRCUIT", "TRIP CKT",
-                              "TC FAIL")
-    )
-    return is_operate and not is_standing
+    from core.status_signals import is_protection_operate
+    return is_protection_operate(name)
 
 
 def detect_fault_presence(payload: dict) -> FaultDetection:

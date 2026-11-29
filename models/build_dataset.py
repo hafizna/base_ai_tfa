@@ -59,6 +59,7 @@ def pipeline_fingerprint():
     root = Path(__file__).resolve().parents[1]
     files = list((root / "core").glob("*.py")) + [
         Path(__file__), root / "models/feature_schema.py",
+        root / "models/rules.py", root / "models/context_training.py",
         root / "webapp/api/ml_predict.py", root / "webapp/api/record_payload.py",
         root / "webapp/api/fault_detection.py", root / "webapp/api/fault_reasoning.py",
         root / "webapp/api/record_analysis.py", root / "webapp/api/record_facts.py",

@@ -76,7 +76,7 @@ def test_fault_b_measurements_do_not_report_healthy_phase_a_impedance():
     assert result["reference_phase"] == "B"
     assert result["v_sag_pct"] > 40
     assert result["impedance_kind"] == "phase_apparent_uncompensated"
-    assert result["z_min_ohm"] > 0  # no zero-crossing instantaneous V/I minimum
+    assert "z_stable_ohm" not in result  # the initial trip leaves no full pre-trip window
 
 
 def test_receive_after_trip_is_not_trip_permission():
@@ -110,3 +110,68 @@ def test_three_pole_trip_does_not_reweight_petir_cause(monkeypatch):
     animal = next(item for item in result["cause_ranking"] if item["cause"] == "HEWAN")
     assert animal["confidence"] == round(result["calibrated_probabilities"]["HEWAN"], 3)
     assert not any("Mekanisme petir terindikasi" in item["text"] for item in result["evidence"])
+
+
+def test_diagnostic_rule_and_reclose_context_keep_separate_scores(monkeypatch):
+    model = CauseModel()
+    monkeypatch.setattr(ml_predict, "_load_model", lambda: {"clf": model,
+        "feature_cols": ["peak_fault_current_a"]})
+    original = ml_predict.extract_ml_features
+    monkeypatch.setattr(ml_predict, "extract_ml_features", lambda value, relay_type="21": {
+        **original(value, relay_type), "ct_anomaly_detected": True, "ct_anomaly_evidence": "Review CT mapping."})
+    result = ml_predict.run_ml_prediction(full_reclose_refault_payload())
+    assert model.calls == 0
+    assert result["tier1"]["scope"] == "cause"
+    assert result["event_context"]["rule"]["scope"] == "context"
+    assert result["cause_assessment"]["confidence_kind"] == "rule_heuristic"
+    assert result["cause_assessment"]["confirmed"] is False
+    assert result["cause_assessment"]["evidence_scope"] == "deterministic_feature_rules"
+    assert len(result["cause_ranking"]) == 1  # unscored classes have no invented probabilities
+    assert result["raw_probabilities"] is None
+    assert len(result["meta"]["rule_audit"]["matches"]) >= 2
+
+
+
+def test_episode_impedance_requires_full_pretrip_cycle_and_uses_same_phase():
+    import numpy as np
+    from core.event_analysis import EventWindow
+    from webapp.api.routers.relay_21 import _episode_electrical_metrics
+
+    time = np.arange(0, .2, .001)
+    sinusoid = np.sin(2 * np.pi * 50 * time)
+    fault = time >= .04
+    voltage = np.where(fault, 25, 100) * sinusoid
+    current = np.where(fault, 5000, 100) * sinusoid
+    # The first cycle is deliberately corrupted.
+    early = (time >= .04) & (time < .06)
+    voltage[early] += 100
+    channels = [
+        {"name": name, "canonical_name": name, "phase": name[1], "measurement": kind,
+         "unit": unit, "samples": samples.tolist()}
+        for name, kind, unit, samples in (("VB", "voltage", "kV", voltage),
+                                         ("IB", "current", "A", current),
+                                         ("VA", "voltage", "kV", 400 * sinusoid))
+    ]
+    window = EventWindow(0, 0, 40, 40, 110, 110, 70, "test", 1.0, fault_episodes=[
+        {"episode_index": 0, "inception_time_ms": 40, "clearing_time_ms": 110, "faulted_phases": ["B"]},
+    ])
+    payload = {"time": time.tolist(), "frequency": 50, "analog_channels": channels,
+               "status_channels": [{"name": "Any Trip", "samples": (time >= .095).astype(int).tolist()}]}
+    episode = _episode_electrical_metrics(payload, window)[0]
+    assert episode["reference_phase"] == "B"
+    assert episode["phases"]["B"]["z_stable_ohm"] == 5
+    assert episode["phases"]["B"]["impedance_window_start_ms"] == 70
+    assert "z_stable_ohm" not in episode["phases"]["A"]
+    payload["status_channels"][0]["samples"] = (time >= .07).astype(int).tolist()
+    assert "z_stable_ohm" not in _episode_electrical_metrics(payload, window)[0]["phases"]["B"]
+
+
+
+def test_cli_lightning_mechanism_does_not_classify_using_relay_current():
+    from models.predict import _petir_subtype_description
+
+    for current in (4000, 19300, 50000):
+        text = _petir_subtype_description({"faulted_phases": "A+B", "peak_fault_current_a": current})
+        assert "SF/BFO belum dapat ditentukan" in text
+        assert "LDS/Vaisala" in text
+        assert "kA" not in text
