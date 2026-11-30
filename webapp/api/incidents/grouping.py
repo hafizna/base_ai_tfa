@@ -19,6 +19,11 @@ produced both:
   of one record names the other substation, and the fault starts agree
   within ``MAX_CLOCK_REMAINDER_S`` after a whole time-zone offset.
 
+With a network context (``context_registry``: SLD registry and crosswalk),
+records resolve to GI codes. One code is one station, a crosswalk far-end
+code is a line match, and two GIs related in the SLD link as
+``far_end_sld_relation`` when their clocks agree.
+
 Station names match on the full name or a PLN short code ("CGRLG" for
 CIGERELENG). Weaker readings are reported but never merged on their own:
 
@@ -48,6 +53,7 @@ from typing import Any, Optional
 
 from core.clock_offsets import MAX_CLOCK_REMAINDER_S, split_clock_offset
 
+from .context_registry import ContextRegistry
 from .models import IncidentRecord
 from .time_axis import _axis_origin_s, clock_group, fault_phases, fault_start_s, own_start, station_of
 
@@ -59,8 +65,8 @@ _MIN_STATION_KEY_LEN = 4
 # records carrying them share nothing but the default.
 _PLACEHOLDER_NAMES = {"NR", "STATIONNAME", "MICOM", "UNKNOWN", "STATION", "SUBSTATION", "RECORDER", "1"}
 
-ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match")
-REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch")
+ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match", "far_end_sld_relation")
+REVIEW_REASONS = ("far_end_clock_drift", "same_station_clock_drift", "time_only_coincident", "phase_mismatch")
 
 
 def _station_key(name: Optional[str]) -> str:
@@ -129,9 +135,11 @@ class _Facts:
     start: Optional[datetime]
     fault: Optional[datetime]
     phases: set[str]
+    gi_code: Optional[str] = None
+    far_codes: frozenset[str] = frozenset()
 
 
-def _facts(record: IncidentRecord) -> _Facts:
+def _facts(record: IncidentRecord, context: Optional[ContextRegistry] = None) -> _Facts:
     start = own_start(record)
     t_fault = fault_start_s(record)
     fault = start + timedelta(seconds=t_fault - _axis_origin_s(record)) if start is not None and t_fault is not None else None
@@ -143,7 +151,25 @@ def _facts(record: IncidentRecord) -> _Facts:
         start=start,
         fault=fault,
         phases=fault_phases(record),
+        **_context_of(record, context),
     )
+
+
+def _context_of(record: IncidentRecord, context: Optional[ContextRegistry]) -> dict[str, Any]:
+    if context is None or context.empty:
+        return {}
+    meta = (record.canonical_snapshot or {}).get("source_metadata") or {}
+    station = str(meta.get("station_name") or record.station_name or "")
+    dev = str(meta.get("rec_dev_id") or record.relay_id or "")
+    line_text = " ".join(str(p or "") for p in (record.bay_name, record.source_filename))
+    res = context.resolve(station, dev, line_text)
+    return {"gi_code": res.gi_code, "far_codes": frozenset(res.far_codes)}
+
+
+def _site(code: str) -> str:
+    """One substation complex: the 500/150/70 kV buses of one site carry the
+    same code with a voltage digit (KSGHN7 and KSGHN are both Kesugihan)."""
+    return re.sub(r"\d+$", "", code.split("@")[0])
 
 
 def _seconds(a: Optional[datetime], b: Optional[datetime]) -> Optional[float]:
@@ -159,9 +185,12 @@ def _phases_compatible(a: set[str], b: set[str]) -> bool:
     return not a or not b or bool(a & b)
 
 
-def _link(a: _Facts, b: _Facts) -> Optional[dict[str, Any]]:
+def _link(a: _Facts, b: _Facts, context: Optional[ContextRegistry] = None) -> Optional[dict[str, Any]]:
     """The strongest reading that ties ``a`` and ``b`` to one fault, or None."""
-    same_station = same_station_name(a.station, b.station)
+    if a.gi_code and b.gi_code:
+        same_station = _site(a.gi_code) == _site(b.gi_code)
+    else:
+        same_station = same_station_name(a.station, b.station)
 
     if a.recorder is not None and a.recorder == b.recorder:
         gap = _seconds(b.start, a.start)
@@ -185,12 +214,26 @@ def _link(a: _Facts, b: _Facts) -> Optional[dict[str, Any]]:
                    "phases_a": sorted(a.phases), "phases_b": sorted(b.phases)}
         return out
 
+    coded = bool(a.gi_code and b.gi_code)
     if same_station:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
             return reading("same_station_coincident")
+        if coded and abs(remainder) <= MAX_DRIFT_REVIEW_S and phases_ok:
+            return {"reason": "same_station_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
         return None
 
     line_match = _names_station(a.record, b.station) or _names_station(b.record, a.station)
+    if a.gi_code and b.gi_code and (a.gi_code in b.far_codes or b.gi_code in a.far_codes):
+        line_match = True
+    if not line_match and a.gi_code and b.gi_code and context is not None and context.connected(a.gi_code, b.gi_code):
+        # Neighbouring GIs in the SLD, but no record says this is the line
+        # between them: accept only on clocks that agree.
+        if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
+            return reading("far_end_sld_relation")
+        if abs(remainder) <= MAX_DRIFT_REVIEW_S and phases_ok:
+            return {"reason": "far_end_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h,
+                    "basis": "sld_relation"}
+        return None
     if line_match:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
             return reading("far_end_line_match")
@@ -228,12 +271,14 @@ class ProposedGroup:
     links: list[dict[str, Any]] = field(default_factory=list)
     review: list[dict[str, Any]] = field(default_factory=list)
     status: str = "PROPOSED"          # PROPOSED | NEEDS_REVIEW | SINGLE_RECORD
+    gi_codes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "group_key": self.group_key,
             "analysis_ids": self.analysis_ids,
             "stations": self.stations,
+            "gi_codes": self.gi_codes,
             "start_iso": self.start_iso,
             "status": self.status,
             "links": self.links,
@@ -246,20 +291,20 @@ def _group_key(analysis_ids: list[str]) -> str:
     return f"grp_{digest[:12]}"
 
 
-def propose_groups(records: list[IncidentRecord]) -> dict[str, Any]:
+def propose_groups(records: list[IncidentRecord], context: Optional[ContextRegistry] = None) -> dict[str, Any]:
     """Group ``records`` into proposed incidents.
 
     Returns ``{"groups": [...], "review_links": [...]}``. Accepted links merge
     groups. Review links stay between groups, and each group a review link
     touches is marked ``NEEDS_REVIEW``."""
-    facts = sorted((_facts(r) for r in records), key=lambda f: f.rid)
+    facts = sorted((_facts(r, context) for r in records), key=lambda f: f.rid)
     uf = _UnionFind([f.rid for f in facts])
     accepted: list[dict[str, Any]] = []
     review: list[dict[str, Any]] = []
 
     for i, a in enumerate(facts):
         for b in facts[i + 1:]:
-            link = _link(a, b)
+            link = _link(a, b, context)
             if link is None:
                 continue
             link = {"a": a.rid, "b": b.rid, **link}
@@ -282,6 +327,7 @@ def propose_groups(records: list[IncidentRecord]) -> dict[str, Any]:
             earliest = min(starts) if starts else None
         except TypeError:
             earliest = None
+        codes = sorted({f.gi_code for f in group_facts if f.gi_code})
         group = ProposedGroup(
             group_key=_group_key(ids),
             analysis_ids=ids,
@@ -289,6 +335,7 @@ def propose_groups(records: list[IncidentRecord]) -> dict[str, Any]:
             start_iso=earliest.isoformat() if earliest else None,
             links=[l for l in accepted if uf.find(l["a"]) == root],
             status="SINGLE_RECORD" if len(ids) == 1 else "PROPOSED",
+            gi_codes=codes,
         )
         groups.append(group)
         root_of_group[root] = group
