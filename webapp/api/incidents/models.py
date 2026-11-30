@@ -99,6 +99,7 @@ EVIDENCE_TYPES = {
     "LIGHTNING_DETECTION",
     "PROTECTION_ENGINEER_NOTE",
     "PHOTO",
+    "EXTERNAL_SYSTEM",
     "OTHER",
 }
 
@@ -357,6 +358,9 @@ class IncidentEvidence:
     attachment_name: Optional[str] = None
     created_by: Optional[str] = None
     created_at: str = ""
+    # A structured claim (external_evidence.validate_claim) when the evidence
+    # states a cause, location or reclose outcome; None for free-text evidence.
+    claim: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -371,6 +375,7 @@ class IncidentEvidence:
             "attachment_name": self.attachment_name,
             "created_by": self.created_by,
             "created_at": self.created_at,
+            "claim": self.claim,
         }
 
     @staticmethod
@@ -387,6 +392,7 @@ class IncidentEvidence:
             attachment_name=data.get("attachment_name"),
             created_by=data.get("created_by"),
             created_at=data.get("created_at", ""),
+            claim=data.get("claim"),
         )
 
 

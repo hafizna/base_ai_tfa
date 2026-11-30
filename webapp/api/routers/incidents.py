@@ -90,6 +90,7 @@ class EvidenceCreateRequest(BaseModel):
     observed_at_iso: Optional[str] = None
     attachment_name: Optional[str] = None
     created_by: Optional[str] = None
+    claim: Optional[dict[str, Any]] = None       # external_evidence claim contract
 
 
 class FeedbackRequest(BaseModel):
@@ -258,6 +259,17 @@ async def add_evidence(incident_id: str, body: EvidenceCreateRequest):
     except IncidentServiceError as exc:
         _handle(exc)
     return evidence.to_dict()
+
+
+@router.post("/{incident_id}/evidence/import")
+async def import_evidence(incident_id: str, file: UploadFile = File(...), created_by: Optional[str] = None):
+    """Attach claims from a unit's CSV export (SMDE/RIFLE report, patrol
+    log). Invalid rows are returned as errors, not attached."""
+    text = (await file.read()).decode("utf-8-sig", errors="replace")
+    try:
+        return await run_in_threadpool(incident_service.import_evidence_csv, incident_id, text, created_by)
+    except IncidentServiceError as exc:
+        _handle(exc)
 
 
 @router.get("/{incident_id}/evidence")
