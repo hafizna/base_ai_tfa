@@ -841,9 +841,10 @@ def _unattached_record(analysis_id: str) -> IncidentRecord:
 def propose_incident_groups(analysis_ids: list[str]) -> dict[str, Any]:
     """Propose incidents for a set of analyses. Nothing is created: the
     operator confirms each group before it becomes an incident."""
+    from .context_registry import load_context
     from .grouping import propose_groups
 
     unique = list(dict.fromkeys(analysis_ids))
     if not unique:
         raise IncidentServiceError("analysis_ids is empty.", status_code=422)
-    return propose_groups([_unattached_record(a) for a in unique])
+    return propose_groups([_unattached_record(a) for a in unique], load_context())

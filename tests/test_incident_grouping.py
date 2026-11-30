@@ -118,3 +118,42 @@ def test_voltage_prefix_does_not_split_station():
         rec("b1", "150kV GI Kebumen", "DFR", T0 + timedelta(milliseconds=200)),
     ])
     assert groups_of(r) == [("a1", "b1")]
+
+
+from webapp.api.incidents.context_registry import ContextRegistry
+
+CTX = ContextRegistry(
+    names={"RWALO": "Rawalo", "PBLGA": "Purbalingga", "KLBKL": "Kalibakal", "UNGAR": "Ungaran"},
+    relations=[("RWALO", "PBLGA", "150"), ("RWALO", "KLBKL", "150")],
+    crosswalk={("NR", "LINE_DISTANCE_RELAY"): ("PBLGA", {"RWALO"})},
+)
+
+
+def test_crosswalk_resolves_placeholder_header():
+    r = propose_groups([
+        rec("a1", "GI RAWALO", "BAY 3", T0),
+        rec("b1", "NR", "LINE_DISTANCE_RELAY", T0 + timedelta(milliseconds=20)),
+    ], CTX)
+    assert groups_of(r) == [("a1", "b1")]
+    assert r["groups"][0]["gi_codes"] == ["PBLGA", "RWALO"]
+
+
+def test_sld_relation_links_neighbours_on_agreeing_clocks_only():
+    near = propose_groups([
+        rec("a1", "GI RAWALO", "BAY 3", T0),
+        rec("b1", "GI KALIBAKAL", "BAY 1", T0 + timedelta(milliseconds=30)),
+    ], CTX)
+    assert near["groups"][0]["links"][0]["reason"] == "far_end_sld_relation"
+    far = propose_groups([
+        rec("a1", "GI RAWALO", "BAY 3", T0),
+        rec("b1", "GI KALIBAKAL", "BAY 1", T0 + timedelta(minutes=19)),
+    ], CTX)
+    assert groups_of(far) == [("a1",), ("b1",)]
+
+
+def test_unrelated_gis_not_linked_by_registry():
+    r = propose_groups([
+        rec("a1", "GI PURBALINGGA", "BAY 3", T0),
+        rec("b1", "GI UNGARAN", "BAY 1", T0 + timedelta(milliseconds=600)),
+    ], CTX)
+    assert groups_of(r) == [("a1",), ("b1",)]
