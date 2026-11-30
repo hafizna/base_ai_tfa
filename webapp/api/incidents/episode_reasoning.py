@@ -130,8 +130,22 @@ def _reclose_row(row: dict[str, Any], episode: FaultEpisode, records_by_id: dict
             f"{lead}; reclose dibaca dari rekaman {source.get('station') or 'perekam lain'}"
             + (" (GI yang sama)." if source.get("same_station") else " (ujung lain line).")
         ] + row["evidence"]
+    if _energized_no_load(episode, records_by_id):
+        row["evidence"] = row["evidence"] + [
+            "Setelah PMT close tegangan kembali normal, tetapi arus beban tidak kembali (hanya arus charging): "
+            "line bertegangan dari GI ini, PMT ujung lawan belum close atau gagal reclose."
+        ]
     row["rules"] = sorted(set(row["rules"]) | {"F6.4", "F6.5"}, key=_rule_order)
     return row
+
+
+def _energized_no_load(episode: FaultEpisode, records_by_id: dict[str, IncidentRecord]) -> bool:
+    for rid in episode.member_record_ids:
+        record = records_by_id.get(rid)
+        sequence = (((record.canonical_snapshot or {}).get("event_window") or {}).get("sequence") or {}) if record else {}
+        if (sequence.get("electrical_recovery") or {}).get("restoration_state") == "energized_no_load":
+            return True
+    return False
 
 
 def _other_end_rows(episode: FaultEpisode, records_by_id: dict[str, IncidentRecord],
