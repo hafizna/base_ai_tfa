@@ -18,7 +18,9 @@ Reasons:
   error.
 - ``MODEL_DISAGREES``: out-of-fold, the model gives the label less than
   ``--max-p-label`` while it is fairly sure (``--min-confidence``) of another
-  class. Needs ``--predictions`` from ``models.evaluate_dataset``.
+  class. Needs ``--predictions`` from ``models.evaluate_dataset``. A
+  disagreement towards the majority class (PETIR) is left out: a weak model
+  leans to the class it saw most, which says nothing about the label.
 
     python -m models.label_review --dataset data/features/labeled_features_v2.csv \\
         --predictions out/oof.csv --out out/label_review.csv
@@ -51,8 +53,11 @@ def _truthy(value) -> bool | None:
 def build_queue(rows: list[dict], predictions: dict[str, dict] | None = None,
                 min_confidence: float = 0.6, max_p_label: float = 0.15) -> list[dict]:
     by_group = defaultdict(set)
+    counts = defaultdict(int)
     for row in rows:
         by_group[row["event_group"]].add(row["label"])
+        counts[row["label"]] += 1
+    majority = max(counts, key=counts.get) if counts else None
     queue = []
     for row in rows:
         reasons = []
@@ -64,7 +69,7 @@ def build_queue(rows: list[dict], predictions: dict[str, dict] | None = None,
         if held is False and row["label"] in TRANSIENT_ONLY:
             reasons.append("RECLOSE_FAILED_TRANSIENT_LABEL")
         pred = (predictions or {}).get(row["record_fingerprint"])
-        if pred and pred["predicted"] != row["label"] and float(pred["confidence"]) >= min_confidence \
+        if pred and pred["predicted"] != row["label"] and pred["predicted"] != majority and float(pred["confidence"]) >= min_confidence \
                 and float(pred["p_label"]) <= max_p_label:
             reasons.append("MODEL_DISAGREES")
         if not reasons:
