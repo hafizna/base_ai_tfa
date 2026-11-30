@@ -26,6 +26,14 @@ CURRENT_RMS_STEP_RATIO = 1.50  # max 1-cycle RMS / prefault-RMS
 VOLTAGE_SAG_PU = 0.10          # fractional drop in faulted-phase RMS
 HARD_VOLTAGE_SAG_PU = 0.25     # sag deep enough to count as hard evidence
 I0_I1_RATIO = 0.20             # zero-sequence unbalance
+# A single-phase-to-ground fault draws I0 = I1 = I2. A current step this
+# large with that signature is a fault even when a stiff bus-side VT shows
+# little sag (Rule F1.1 exception).
+SLG_STEP_RATIO = 10.0
+SLG_SEQUENCE_RATIO = 0.8
+# A current step this large on a live line with no sag and no fault
+# signature rose from a near-zero prefault: an energization capture.
+ENERGIZATION_STEP_RATIO = 10.0
 I2_I1_RATIO = 0.15             # negative-sequence unbalance
 HARD_I0_I1_RATIO = 0.30
 HARD_I2_I1_RATIO = 0.30
@@ -42,6 +50,11 @@ class FaultDetection:
     i0_i1_ratio: float = 0.0
     i2_i1_ratio: float = 0.0
     protection_operated: bool = False
+    # Why a rejected record is still worth keeping as context: "energization"
+    # (current rises from near zero on a live line, e.g. a reclose or line
+    # energization capture) or "voltage_loss" (line voltage collapses with no
+    # current change, a breaker opening seen by a line-side VT). None otherwise.
+    capture_kind: Optional[str] = None
 
     @property
     def no_fault(self) -> bool:
@@ -208,7 +221,16 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
     # a current step counts only together with a sag. A step on normal
     # voltage is load or switching — e.g. a DFR triggered as a feeder current
     # rose from 3 A to 70 A with the breaker closed throughout.
-    current_step_is_fault = has_current_step and (not voltage_live or has_sag)
+    slg_signature = (
+        has_current_step and peak_ratio >= SLG_STEP_RATIO
+        and i0_i1 >= SLG_SEQUENCE_RATIO and i2_i1 >= SLG_SEQUENCE_RATIO
+    )
+    current_step_is_fault = has_current_step and (not voltage_live or has_sag or slg_signature)
+    if slg_signature and voltage_live and not has_sag:
+        reasons.append(
+            f"pola gangguan satu fasa ke tanah (I0/I1 {i0_i1 * 100:.0f}%, I2/I1 {i2_i1 * 100:.0f}%) "
+            f"dengan arus {peak_ratio:.1f}x prefault, walau sag kecil"
+        )
     if has_current_step and not current_step_is_fault:
         reasons = [r for r in reasons if not r.startswith("lonjakan arus")]
     analog_hard_fault = (
@@ -217,7 +239,15 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
         or (has_sag and has_hard_unbalance)
     )
     is_fault = protection_operated or analog_hard_fault
+    capture_kind: Optional[str] = None
     if not is_fault:
+        if voltage_live and has_current_step and peak_ratio >= ENERGIZATION_STEP_RATIO and not has_sag:
+            capture_kind = "energization"
+        elif (has_hard_sag and voltage_live and 0 < peak_ratio < CURRENT_STEP_RATIO
+              and not has_hard_unbalance):
+            # Current was measured and stayed put while the line voltage fell.
+            # peak_ratio of 0 means no usable current channel: not evidence.
+            capture_kind = "voltage_loss"
         current_text = (
             f"arus naik {peak_ratio:.2f}x prefault tanpa voltage sag — beban/switching, bukan gangguan"
             if has_current_step else
@@ -242,6 +272,10 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
             sag_text,
             unbalance_text,
         ]
+        if capture_kind == "energization":
+            reasons.append("arus naik dari hampir nol pada saluran bertegangan: rekaman energize atau reclose, dipakai sebagai konteks")
+        elif capture_kind == "voltage_loss":
+            reasons.append("tegangan saluran hilang tanpa perubahan arus: PMT terbuka terlihat dari VT sisi line, dipakai sebagai konteks")
 
     return FaultDetection(
         is_fault=is_fault,
@@ -252,4 +286,5 @@ def detect_fault_presence(payload: dict) -> FaultDetection:
         i0_i1_ratio=round(i0_i1, 3),
         i2_i1_ratio=round(i2_i1, 3),
         protection_operated=protection_operated,
+        capture_kind=capture_kind,
     )

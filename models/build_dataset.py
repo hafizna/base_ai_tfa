@@ -232,8 +232,12 @@ def extract_source(path, feedback=None):
     if record is None:
         raise ValueError("COMTRADE parse failed")
     payload = record_to_payload(record)
-    if detect_fault_presence(payload).no_fault:
-        raise ValueError("No-fault gate; cannot use a cause label")
+    gate = detect_fault_presence(payload)
+    if gate.no_fault:
+        # Energization and voltage-loss captures are context for an incident,
+        # not examples of a fault waveform, so they stay out of training too.
+        kind = f" ({gate.capture_kind} capture)" if gate.capture_kind else ""
+        raise ValueError(f"No-fault gate{kind}; cannot use a cause label")
     row = extract_ml_features(payload, "21", event_window=corrected_window(payload, feedback))
     row.update(station_name=record.station_name, feature_version=FEATURE_VERSION,
                scaling_ok=row["peak_fault_current_a"] >= 200,
