@@ -1,0 +1,258 @@
+"""Automatic incident grouping: propose which records belong to one incident.
+
+Today an operator creates an incident and attaches records by hand. This
+module takes a pile of records (one upload batch, one UPT folder, one day)
+and proposes the groups, with the reason for every link, so the operator
+reviews proposals instead of sorting files.
+
+A link between two records is accepted only on evidence that one fault
+produced both:
+
+- ``same_recorder_sequence``: one recorder (one clock), records starting
+  within ``SAME_RECORDER_WINDOW_S`` of each other. A trip, reclose and
+  lockout of one bay often come out as several files.
+- ``same_station_coincident``: two recorders at one substation whose fault
+  starts agree within ``MAX_CLOCK_REMAINDER_S`` after a whole time-zone
+  offset (relay and external DFR of the same bay, or two bays seeing one
+  busbar fault).
+- ``far_end_line_match``: recorders at two substations, where the line name
+  of one record names the other substation, and the fault starts agree
+  within ``MAX_CLOCK_REMAINDER_S`` after a whole time-zone offset.
+
+Two weaker readings are reported but never merged on their own:
+
+- ``far_end_clock_drift``: the line names match and the fault phases agree,
+  but the clocks disagree by more than ``MAX_CLOCK_REMAINDER_S`` (up to
+  ``MAX_DRIFT_REVIEW_S``). This is the "K2 at 19 minutes" case: probably the
+  same fault on a recorder whose clock drifted. It needs an operator.
+- ``time_only_coincident``: two substations, fault starts within
+  ``TIME_ONLY_WINDOW_S`` on the same clock, but nothing in the names ties
+  the records to one line. Could be one fault seen across the grid, could be
+  two faults.
+
+Groups are deterministic: the same records always give the same
+``group_key``, whatever order they come in.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Optional
+
+from core.clock_offsets import MAX_CLOCK_REMAINDER_S, split_clock_offset
+
+from .models import IncidentRecord
+from .time_axis import _axis_origin_s, clock_group, fault_phases, fault_start_s, own_start, station_of
+
+SAME_RECORDER_WINDOW_S = 120.0
+MAX_DRIFT_REVIEW_S = 3600.0
+TIME_ONLY_WINDOW_S = 0.05
+_MIN_STATION_KEY_LEN = 4
+
+ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match")
+REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident")
+
+
+def _station_key(name: Optional[str]) -> str:
+    text = re.sub(r"\s+", " ", str(name or "").strip().upper())
+    text = re.sub(r"^(GITET|GIS|GI)\b\s*", "", text)
+    return re.sub(r"[^A-Z0-9]", "", text)
+
+
+def _line_text(record: IncidentRecord) -> str:
+    """Everything that may name the line: bay, recorder id, file name."""
+    meta = (record.canonical_snapshot or {}).get("source_metadata") or {}
+    parts = [record.bay_name, meta.get("rec_dev_id"), record.relay_id, meta.get("bay_name"), record.source_filename]
+    return re.sub(r"[^A-Z0-9]", "", " ".join(str(p or "") for p in parts).upper())
+
+
+def _names_station(record: IncidentRecord, station: str) -> bool:
+    key = _station_key(station)
+    if len(key) < _MIN_STATION_KEY_LEN:
+        return False
+    text = _line_text(record)
+    own = _station_key(station_of(record) or record.station_name)
+    if own and own == key:
+        return False
+    return key in text
+
+
+@dataclass
+class _Facts:
+    record: IncidentRecord
+    rid: str
+    station: str
+    recorder: Optional[str]
+    start: Optional[datetime]
+    fault: Optional[datetime]
+    phases: set[str]
+
+
+def _facts(record: IncidentRecord) -> _Facts:
+    start = own_start(record)
+    t_fault = fault_start_s(record)
+    fault = start + timedelta(seconds=t_fault - _axis_origin_s(record)) if start is not None and t_fault is not None else None
+    return _Facts(
+        record=record,
+        rid=record.analysis_id,
+        station=station_of(record) or (record.station_name or ""),
+        recorder=clock_group(record),
+        start=start,
+        fault=fault,
+        phases=fault_phases(record),
+    )
+
+
+def _seconds(a: Optional[datetime], b: Optional[datetime]) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    try:
+        return (a - b).total_seconds()
+    except TypeError:  # one aware, one naive
+        return None
+
+
+def _phases_compatible(a: set[str], b: set[str]) -> bool:
+    return not a or not b or bool(a & b)
+
+
+def _link(a: _Facts, b: _Facts) -> Optional[dict[str, Any]]:
+    """The strongest reading that ties ``a`` and ``b`` to one fault, or None."""
+    same_station = bool(_station_key(a.station)) and _station_key(a.station) == _station_key(b.station)
+
+    if a.recorder is not None and a.recorder == b.recorder:
+        gap = _seconds(b.start, a.start)
+        if gap is not None and abs(gap) <= SAME_RECORDER_WINDOW_S:
+            return {"reason": "same_recorder_sequence", "gap_s": round(gap, 3)}
+        return None
+
+    difference = _seconds(a.fault, b.fault)
+    if difference is None or not _phases_compatible(a.phases, b.phases):
+        return None
+    remainder, zone = split_clock_offset(difference)
+    zone_h = (zone / 3600.0) if zone else None
+
+    if same_station:
+        if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
+            return {"reason": "same_station_coincident", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
+        return None
+
+    line_match = _names_station(a.record, b.station) or _names_station(b.record, a.station)
+    if line_match:
+        if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
+            return {"reason": "far_end_line_match", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
+        if abs(remainder) <= MAX_DRIFT_REVIEW_S:
+            return {"reason": "far_end_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
+        return None
+
+    if abs(difference) <= TIME_ONLY_WINDOW_S:
+        return {"reason": "time_only_coincident", "clock_offset_s": round(difference, 3), "zone_offset_h": None}
+    return None
+
+
+class _UnionFind:
+    def __init__(self, items: list[str]):
+        self.parent = {i: i for i in items}
+
+    def find(self, x: str) -> str:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[max(ra, rb)] = min(ra, rb)
+
+
+@dataclass
+class ProposedGroup:
+    group_key: str
+    analysis_ids: list[str]
+    stations: list[str]
+    start_iso: Optional[str]
+    links: list[dict[str, Any]] = field(default_factory=list)
+    review: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "PROPOSED"          # PROPOSED | NEEDS_REVIEW | SINGLE_RECORD
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_key": self.group_key,
+            "analysis_ids": self.analysis_ids,
+            "stations": self.stations,
+            "start_iso": self.start_iso,
+            "status": self.status,
+            "links": self.links,
+            "review": self.review,
+        }
+
+
+def _group_key(analysis_ids: list[str]) -> str:
+    digest = hashlib.sha1("|".join(sorted(analysis_ids)).encode("utf-8")).hexdigest()
+    return f"grp_{digest[:12]}"
+
+
+def propose_groups(records: list[IncidentRecord]) -> dict[str, Any]:
+    """Group ``records`` into proposed incidents.
+
+    Returns ``{"groups": [...], "review_links": [...]}``. Accepted links merge
+    groups. Review links stay between groups, and each group a review link
+    touches is marked ``NEEDS_REVIEW``."""
+    facts = sorted((_facts(r) for r in records), key=lambda f: f.rid)
+    uf = _UnionFind([f.rid for f in facts])
+    accepted: list[dict[str, Any]] = []
+    review: list[dict[str, Any]] = []
+
+    for i, a in enumerate(facts):
+        for b in facts[i + 1:]:
+            link = _link(a, b)
+            if link is None:
+                continue
+            link = {"a": a.rid, "b": b.rid, **link}
+            if link["reason"] in ACCEPTED_REASONS:
+                accepted.append(link)
+                uf.union(a.rid, b.rid)
+            else:
+                review.append(link)
+
+    members: dict[str, list[_Facts]] = {}
+    for f in facts:
+        members.setdefault(uf.find(f.rid), []).append(f)
+
+    groups: list[ProposedGroup] = []
+    root_of_group: dict[str, ProposedGroup] = {}
+    for root, group_facts in members.items():
+        ids = sorted(f.rid for f in group_facts)
+        starts = [f.start for f in group_facts if f.start is not None]
+        try:
+            earliest = min(starts) if starts else None
+        except TypeError:
+            earliest = None
+        group = ProposedGroup(
+            group_key=_group_key(ids),
+            analysis_ids=ids,
+            stations=sorted({f.station for f in group_facts if f.station}),
+            start_iso=earliest.isoformat() if earliest else None,
+            links=[l for l in accepted if uf.find(l["a"]) == root],
+            status="SINGLE_RECORD" if len(ids) == 1 else "PROPOSED",
+        )
+        groups.append(group)
+        root_of_group[root] = group
+
+    review_links = []
+    for link in review:
+        ga, gb = root_of_group[uf.find(link["a"])], root_of_group[uf.find(link["b"])]
+        if ga is gb:
+            continue  # already tied by stronger evidence
+        link = {**link, "group_a": ga.group_key, "group_b": gb.group_key}
+        review_links.append(link)
+        for g in (ga, gb):
+            g.review.append(link)
+            g.status = "NEEDS_REVIEW"
+
+    groups.sort(key=lambda g: (g.start_iso or "", g.group_key))
+    return {"groups": [g.to_dict() for g in groups], "review_links": review_links}

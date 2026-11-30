@@ -134,6 +134,20 @@ class RelationshipOverrideRequest(BaseModel):
     reason: Optional[str] = None
 
 
+class ProposeGroupsRequest(BaseModel):
+    analysis_ids: list[str] = Field(..., min_length=1)
+
+
+@router.post("/propose-groups")
+async def propose_groups(body: ProposeGroupsRequest):
+    """Proposed incidents for a set of analyses, with the reason for every
+    link. Creates nothing."""
+    try:
+        return await run_in_threadpool(incident_service.propose_incident_groups, body.analysis_ids)
+    except IncidentServiceError as exc:
+        _handle(exc)
+
+
 # --- Incident CRUD ------------------------------------------------------------
 
 @router.post("")

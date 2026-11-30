@@ -1,0 +1,87 @@
+from datetime import datetime, timedelta, timezone
+
+from webapp.api.incidents.grouping import propose_groups
+from webapp.api.incidents.models import IncidentRecord
+
+T0 = datetime(2026, 3, 1, 14, 20, 0, tzinfo=timezone(timedelta(hours=7)))
+
+
+def rec(aid, station, device, start, fault_ms=100.0, phases=("A",), bay=None, no_fault=False):
+    snapshot = {
+        "source_metadata": {"station_name": station, "rec_dev_id": device},
+        "analog_trace": {"summary": {} if no_fault else {"fault_start_ms": fault_ms, "high_current_phases": list(phases)}},
+    }
+    return IncidentRecord(
+        incident_record_id=f"ir_{aid}", incident_id="", analysis_id=aid,
+        bay_name=bay, record_start_iso=start.isoformat(), canonical_snapshot=snapshot,
+    )
+
+
+def groups_of(result):
+    return sorted(tuple(g["analysis_ids"]) for g in result["groups"])
+
+
+def test_same_recorder_trip_and_reclose_group():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("a2", "GI KUDUS", "JEKULO 1", T0 + timedelta(seconds=1.2), no_fault=True),
+        rec("a3", "GI KUDUS", "JEKULO 1", T0 + timedelta(hours=3)),
+    ])
+    assert groups_of(r) == [("a1", "a2"), ("a3",)]
+
+
+def test_far_end_line_match_with_time_zone_offset():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 - timedelta(hours=7) + timedelta(milliseconds=30)),
+    ])
+    assert groups_of(r) == [("a1", "b1")]
+    link = r["groups"][0]["links"][0]
+    assert link["reason"] == "far_end_line_match"
+    assert abs(link["zone_offset_h"]) == 7
+
+
+def test_drifted_far_end_needs_review_not_merged():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 + timedelta(minutes=19)),
+    ])
+    assert groups_of(r) == [("a1",), ("b1",)]
+    assert r["review_links"][0]["reason"] == "far_end_clock_drift"
+    assert all(g["status"] == "NEEDS_REVIEW" for g in r["groups"])
+
+
+def test_unrelated_stations_coincident_only_flagged():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("c1", "GI UNGARAN", "PEDAN 2", T0 + timedelta(milliseconds=10)),
+    ])
+    assert groups_of(r) == [("a1",), ("c1",)]
+    assert r["review_links"][0]["reason"] == "time_only_coincident"
+
+
+def test_incompatible_phases_not_linked():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0, phases=("A",)),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0, phases=("B",)),
+    ])
+    assert groups_of(r) == [("a1",), ("b1",)]
+    assert r["review_links"] == []
+
+
+def test_same_station_relay_and_dfr():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "P546 JEKULO", T0),
+        rec("d1", "Kudus", "DFR BAY 3", T0 + timedelta(milliseconds=400)),
+    ])
+    assert groups_of(r) == [("a1", "d1")]
+
+
+def test_group_key_is_order_independent():
+    records = [
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0),
+    ]
+    k1 = propose_groups(records)["groups"][0]["group_key"]
+    k2 = propose_groups(list(reversed(records)))["groups"][0]["group_key"]
+    assert k1 == k2
