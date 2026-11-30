@@ -110,3 +110,11 @@ def test_placeholder_header_is_not_a_recorder():
         rec("a2", "Station name", "Object name_0", T0 + timedelta(seconds=5)),
     ])
     assert groups_of(r) == [("a1",), ("a2",)]
+
+
+def test_voltage_prefix_does_not_split_station():
+    r = propose_groups([
+        rec("a1", "GI 150KV KEBUMEN", "GOMBONG 1", T0),
+        rec("b1", "150kV GI Kebumen", "DFR", T0 + timedelta(milliseconds=200)),
+    ])
+    assert groups_of(r) == [("a1", "b1")]
