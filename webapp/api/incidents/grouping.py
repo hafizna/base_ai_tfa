@@ -39,6 +39,13 @@ CIGERELENG). Weaker readings are reported but never merged on their own:
   the records to one line. Could be one fault seen across the grid, could be
   two faults.
 
+Clock drift is learned, not guessed: when the same two recorders disagree
+by the same amount (within ``CLOCK_LEARN_AGREE_S``) in at least
+``CLOCK_LEARN_MIN_EVENTS`` separate events, that offset is taken as the
+difference between their clocks, and every drift pair between them that fits
+it is accepted as ``clock_corrected_match``. The learned offsets are returned
+as ``clock_corrections`` for the operator to see.
+
 Groups are deterministic: the same records always give the same
 ``group_key``, whatever order they come in.
 """
@@ -60,12 +67,19 @@ from .time_axis import _axis_origin_s, clock_group, fault_phases, fault_start_s,
 SAME_RECORDER_WINDOW_S = 600.0
 MAX_DRIFT_REVIEW_S = 3600.0
 TIME_ONLY_WINDOW_S = 1.0
+# A clock offset between two recorders counts as learned when at least
+# CLOCK_LEARN_MIN_EVENTS separate events (more than an hour apart) show the
+# same offset within CLOCK_LEARN_AGREE_S.
+CLOCK_LEARN_MIN_EVENTS = 2
+CLOCK_LEARN_AGREE_S = 2.0
+_DRIFT_REASONS = ("far_end_clock_drift", "same_station_clock_drift")
 _MIN_STATION_KEY_LEN = 4
 # Header values left at a vendor default name no station or recorder: two
 # records carrying them share nothing but the default.
 _PLACEHOLDER_NAMES = {"NR", "STATIONNAME", "MICOM", "UNKNOWN", "STATION", "SUBSTATION", "RECORDER", "1"}
 
-ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match", "far_end_sld_relation")
+ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match", "far_end_sld_relation",
+                    "clock_corrected_match")
 REVIEW_REASONS = ("far_end_clock_drift", "same_station_clock_drift", "time_only_coincident", "phase_mismatch")
 
 
@@ -314,6 +328,20 @@ def propose_groups(records: list[IncidentRecord], context: Optional[ContextRegis
             else:
                 review.append(link)
 
+    by_rid = {f.rid: f for f in facts}
+    corrections = _learn_clock_offsets(review, by_rid)
+    still_review = []
+    for link in review:
+        learned = _learned_for(link, by_rid, corrections)
+        if learned is None:
+            still_review.append(link)
+            continue
+        link = {**link, "reason": "clock_corrected_match", "drift_reason": link["reason"],
+                "learned_offset_s": learned["offset_s"], "learned_from_events": learned["events"]}
+        accepted.append(link)
+        uf.union(link["a"], link["b"])
+    review = still_review
+
     members: dict[str, list[_Facts]] = {}
     for f in facts:
         members.setdefault(uf.find(f.rid), []).append(f)
@@ -352,4 +380,77 @@ def propose_groups(records: list[IncidentRecord], context: Optional[ContextRegis
             g.status = "NEEDS_REVIEW"
 
     groups.sort(key=lambda g: (g.start_iso or "", g.group_key))
-    return {"groups": [g.to_dict() for g in groups], "review_links": review_links}
+    return {
+        "groups": [g.to_dict() for g in groups],
+        "review_links": review_links,
+        "clock_corrections": [
+            {"recorder_a": ra, "recorder_b": rb, **{k: v for k, v in c.items() if k != "members"}}
+            for (ra, rb), c in sorted(corrections.items())
+        ],
+    }
+
+
+def _pair_offset(link: dict[str, Any], by_rid: dict[str, _Facts]) -> Optional[tuple[tuple[str, str], float]]:
+    """(recorder pair in sorted order, offset of the first recorder's clock
+    over the second's at this fault)."""
+    a, b = by_rid[link["a"]], by_rid[link["b"]]
+    if not a.recorder or not b.recorder or a.recorder == b.recorder:
+        return None
+    offset = float(link["clock_offset_s"])           # a.fault - b.fault after any whole time zone
+    if a.recorder < b.recorder:
+        return (a.recorder, b.recorder), offset
+    return (b.recorder, a.recorder), -offset
+
+
+def _learn_clock_offsets(review: list[dict[str, Any]], by_rid: dict[str, _Facts]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Recorder pairs whose clocks differ by the same amount in several
+    separate events. One event is never enough: a single drifted pair can
+    as well be two faults minutes apart."""
+    samples: dict[tuple[str, str], list[tuple[float, Optional[datetime]]]] = {}
+    for link in review:
+        if link["reason"] not in _DRIFT_REASONS:
+            continue
+        found = _pair_offset(link, by_rid)
+        if found is None:
+            continue
+        pair, offset = found
+        samples.setdefault(pair, []).append((offset, by_rid[link["a"]].start))
+
+    learned = {}
+    for pair, items in samples.items():
+        items.sort(key=lambda x: x[0])
+        best: list[tuple[float, Optional[datetime]]] = []
+        for i, (offset, _) in enumerate(items):
+            cluster = [x for x in items[i:] if x[0] - offset <= CLOCK_LEARN_AGREE_S]
+            if len(cluster) > len(best):
+                best = cluster
+        events: list[datetime] = []
+        for _, start in sorted(best, key=lambda x: (x[1] is None, x[1] or datetime.min)):
+            if start is None:
+                continue
+            if all(abs(_seconds(start, e) or 0.0) > 3600.0 for e in events):
+                events.append(start)
+        if len(events) >= CLOCK_LEARN_MIN_EVENTS:
+            offsets = sorted(x[0] for x in best)
+            learned[pair] = {
+                "offset_s": round(offsets[len(offsets) // 2], 3),
+                "events": len(events),
+                "first_event_iso": events[0].isoformat(),
+                "last_event_iso": events[-1].isoformat(),
+                "members": best,
+            }
+    return learned
+
+
+def _learned_for(link: dict[str, Any], by_rid: dict[str, _Facts],
+                 corrections: dict[tuple[str, str], dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if link["reason"] not in _DRIFT_REASONS:
+        return None
+    found = _pair_offset(link, by_rid)
+    if found is None or found[0] not in corrections:
+        return None
+    pair, offset = found
+    learned = corrections[pair]
+    if abs(offset - learned["offset_s"]) > CLOCK_LEARN_AGREE_S:
+        return None
+    return learned

@@ -167,3 +167,38 @@ def test_coded_same_site_with_drift_goes_to_review():
     ], ctx)
     assert groups_of(r) == [("a1",), ("b1",)]
     assert r["review_links"][0]["reason"] == "same_station_clock_drift"
+
+
+def test_clock_offset_learned_from_two_events():
+    late = timedelta(minutes=19, seconds=3)
+    t1 = T0 + timedelta(days=30)
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 + late),
+        rec("a2", "GI KUDUS", "JEKULO 1", t1),
+        rec("b2", "GI JEKULO", "KUDUS 1", t1 + late + timedelta(milliseconds=400)),
+    ])
+    assert groups_of(r) == [("a1", "b1"), ("a2", "b2")]
+    assert all(l["reason"] == "clock_corrected_match" for g in r["groups"] for l in g["links"])
+    corr = r["clock_corrections"][0]
+    assert corr["events"] == 2 and abs(abs(corr["offset_s"]) - 1143) < 1
+
+
+def test_single_drift_event_is_not_learned():
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 + timedelta(minutes=19)),
+    ])
+    assert r["clock_corrections"] == []
+    assert groups_of(r) == [("a1",), ("b1",)]
+
+
+def test_inconsistent_offsets_are_not_learned():
+    t1 = T0 + timedelta(days=30)
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 + timedelta(minutes=19)),
+        rec("a2", "GI KUDUS", "JEKULO 1", t1),
+        rec("b2", "GI JEKULO", "KUDUS 1", t1 + timedelta(minutes=7)),
+    ])
+    assert r["clock_corrections"] == []
