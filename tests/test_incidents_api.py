@@ -187,3 +187,20 @@ def test_existing_upload_and_canonical_endpoints_still_work(client):
     body = resp.json()
     assert body["record_id"] == analysis_id
     assert body["event_window"]["inception_time_ms"] is not None
+
+
+def test_propose_groups_endpoint(client):
+    a1 = _upload_payload(client, sr.transient_slg_successful_reclose())
+    a2 = _upload_payload(client, sr.permanent_fault_failed_reclose())
+    resp = client.post("/api/incidents/propose-groups", json={"analysis_ids": [a1, a2]})
+    assert resp.status_code == 200
+    body = resp.json()
+    ids = sorted(i for g in body["groups"] for i in g["analysis_ids"])
+    assert ids == sorted([a1, a2])
+    assert all("group_key" in g and g["status"] in {"PROPOSED", "NEEDS_REVIEW", "SINGLE_RECORD"} for g in body["groups"])
+    assert client.get("/api/incidents").json() == []   # proposing creates nothing
+
+
+def test_propose_groups_unknown_analysis_404(client):
+    resp = client.post("/api/incidents/propose-groups", json={"analysis_ids": ["missing"]})
+    assert resp.status_code == 404

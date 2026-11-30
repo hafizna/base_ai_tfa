@@ -817,3 +817,33 @@ def get_fault_section(incident_id: str) -> dict[str, Any]:
     if result is None:
         raise IncidentServiceError("Lokasi gangguan belum dihitung untuk insiden ini.", status_code=404)
     return result
+
+# --- Automatic grouping ------------------------------------------------------
+
+def _unattached_record(analysis_id: str) -> IncidentRecord:
+    """A transient IncidentRecord for an analysis not attached to any incident,
+    built the way ``attach_record`` builds one."""
+    analysis = _canonical_analysis(analysis_id)
+    meta = analysis.source_metadata
+    return IncidentRecord(
+        incident_record_id=f"proposal_{analysis_id}",
+        incident_id="",
+        analysis_id=analysis_id,
+        station_name=meta.get("station_name") or None,
+        relay_id=meta.get("rec_dev_id") or None,
+        record_start_iso=meta.get("start_time_iso"),
+        trigger_time_iso=meta.get("trigger_time_iso"),
+        trigger_offset_s=meta.get("trigger_offset_s"),
+        canonical_snapshot=analysis.to_dict(),
+    )
+
+
+def propose_incident_groups(analysis_ids: list[str]) -> dict[str, Any]:
+    """Propose incidents for a set of analyses. Nothing is created: the
+    operator confirms each group before it becomes an incident."""
+    from .grouping import propose_groups
+
+    unique = list(dict.fromkeys(analysis_ids))
+    if not unique:
+        raise IncidentServiceError("analysis_ids is empty.", status_code=422)
+    return propose_groups([_unattached_record(a) for a in unique])
