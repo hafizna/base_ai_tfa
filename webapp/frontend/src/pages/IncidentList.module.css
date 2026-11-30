@@ -311,3 +311,9 @@
   background: var(--surface);
   cursor: pointer;
 }
+
+.headerActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

@@ -271,3 +271,42 @@ def run_batch_upload(
     result.errors = result.errors + [{"files": f.source_files, "reason": f.error} for f in failures]
     result.reconstruction_status = "completed" if attached and not failures else ("partial" if attached else "failed")
     return result
+
+
+def ingest_and_propose(files: list[UploadedFile]) -> dict[str, Any]:
+    """Analyse every record in ``files`` without attaching it anywhere, then
+    propose which records belong to one incident.
+
+    For a folder or a day of records from many bays: the operator reviews the
+    proposed groups and turns each confirmed one into an incident
+    (``create_incident_from_group``). Records that fail to pair or parse are
+    reported and not kept."""
+    pairs, pairing_errors = pair_files(files)
+    errors = [{"files": e.files, "reason": e.reason} for e in pairing_errors]
+    records = []
+    for pair in pairs:
+        filenames = [raw_store.safe_relative_path(f.filename) for f in pair.files]
+        analysis_id = None
+        try:
+            record = _parse_pair(pair)
+            if record is None or record.total_samples <= 0:
+                raise ValueError("Parsed record has no samples.")
+            payload = _record_to_out(record)
+            analysis_id = save_analysis(payload)
+            raw_store.save_record_files(analysis_id, [(f.filename, f.data) for f in pair.files])
+            records.append({
+                "analysis_id": analysis_id,
+                "source_files": filenames,
+                "source_filename": filenames[0] if pair.kind == "cff" else f"{filenames[0]}+{Path(filenames[1]).name}",
+                "station_name": payload.get("station_name"),
+                "rec_dev_id": payload.get("rec_dev_id"),
+                "start_time_iso": payload.get("start_time_iso"),
+            })
+        except Exception as exc:  # one bad record must not stop the batch
+            if analysis_id:
+                raw_store.delete_record_files(analysis_id)
+                delete_analysis(analysis_id)
+            errors.append({"files": filenames, "reason": str(exc)})
+    proposal = incident_service.propose_incident_groups([r["analysis_id"] for r in records]) if records else {
+        "groups": [], "review_links": [], "clock_corrections": []}
+    return {"records": records, "errors": errors, **proposal}

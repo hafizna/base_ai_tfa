@@ -1096,6 +1096,7 @@ export type EvidenceType =
   | "LIGHTNING_DETECTION"
   | "PROTECTION_ENGINEER_NOTE"
   | "PHOTO"
+  | "EXTERNAL_SYSTEM"
   | "OTHER";
 export type EvidenceConfidence = "CONFIRMED" | "PROBABLE" | "POSSIBLE" | "UNKNOWN";
 
@@ -1135,6 +1136,41 @@ export interface IncidentEvidenceOut {
   attachment_name: string | null;
   created_by: string | null;
   created_at: string;
+  claim?: ExternalClaim | null;
+}
+
+/** A structured claim from outside the incident's own records (external_evidence.py). */
+export type ClaimKind = "CAUSE" | "LOCATION" | "RECLOSE_OUTCOME";
+export type ClaimSource =
+  | "SMDE_RIFLE"
+  | "PATROL"
+  | "FIELD_INSPECTION"
+  | "LOCAL_DE_FL"
+  | "LIGHTNING_DETECTION"
+  | "MANUAL_IMPORT";
+
+export interface ExternalClaim {
+  kind: ClaimKind;
+  source_system: ClaimSource;
+  source_ref?: string | null;
+  observed_at_iso?: string | null;
+  gi_code?: string | null;
+  far_gi_code?: string | null;
+  line_name?: string | null;
+  value: string | { distance_km?: number | null; tower?: string | null; from_gi_code?: string | null };
+  uncertainty?: number | null;
+  status: "CONFIRMED" | "REPORTED";
+}
+
+export interface ExternalEvidenceAssessment {
+  claims: ExternalClaim[];
+  cause_claims: ExternalClaim[];
+  location_claims: ExternalClaim[];
+  reclose_claims: ExternalClaim[];
+  incident_root_cause: "UNCONFIRMED" | string;
+  root_cause_basis: Array<string | null>;
+  location_spread_km: number | null;
+  conflicts: Array<{ type: string; values?: string[]; records?: string; external?: string[] }>;
 }
 
 export interface IncidentOut {
@@ -1313,6 +1349,17 @@ export interface AddEvidenceRequest {
   observed_at_iso?: string | null;
   attachment_name?: string | null;
   created_by?: string | null;
+  claim?: ExternalClaim | null;
+}
+
+export async function importIncidentEvidenceCsv(incidentId: string, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const { data } = await api.post<{ created_evidence_ids: string[]; errors: Array<{ line: number; reason: string }> }>(
+    `/api/incidents/${incidentId}/evidence/import`,
+    form,
+  );
+  return data;
 }
 
 export async function addIncidentEvidence(incidentId: string, body: AddEvidenceRequest) {
@@ -1639,6 +1686,7 @@ export interface PhysicalCauseEvidenceOut {
   records: PhysicalCauseRecordEntry[];
   consistency: PhysicalCauseConsistency;
   incident_root_cause: "UNCONFIRMED" | string;
+  external_evidence?: ExternalEvidenceAssessment;
 }
 
 export interface IncidentHypothesis {
@@ -2013,4 +2061,69 @@ export async function fetchFaultSection(incidentId: string): Promise<FaultSectio
     if ((err as { response?: { status?: number } })?.response?.status === 404) return null;
     throw err;
   }
+}
+
+
+// --- Grouping a folder of records into incidents (grouping.py) ---------------
+
+export interface ProposedGroupLink {
+  a: string;
+  b: string;
+  reason: string;
+  clock_offset_s?: number;
+  zone_offset_h?: number | null;
+  learned_offset_s?: number;
+  [key: string]: unknown;
+}
+
+export interface ProposedGroup {
+  group_key: string;
+  analysis_ids: string[];
+  stations: string[];
+  gi_codes: string[];
+  start_iso: string | null;
+  status: "PROPOSED" | "NEEDS_REVIEW" | "SINGLE_RECORD";
+  links: ProposedGroupLink[];
+  review: ProposedGroupLink[];
+}
+
+export interface IngestedRecord {
+  analysis_id: string;
+  source_files: string[];
+  source_filename: string;
+  station_name: string | null;
+  rec_dev_id: string | null;
+  start_time_iso: string | null;
+}
+
+export interface IngestProposal {
+  records: IngestedRecord[];
+  errors: Array<{ files: string[]; reason: string }>;
+  groups: ProposedGroup[];
+  review_links: ProposedGroupLink[];
+  clock_corrections: Array<{
+    recorder_a: string;
+    recorder_b: string;
+    offset_s: number;
+    drift_s_per_day: number | null;
+    events: number;
+    first_event_iso: string;
+    last_event_iso: string;
+  }>;
+}
+
+export async function ingestAndProposeGroups(files: File[]) {
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file, uploadPath(file)));
+  const { data } = await api.post<IngestProposal>("/api/incidents/ingest-propose", form);
+  return data;
+}
+
+export async function createIncidentFromGroup(body: {
+  analysis_ids: string[];
+  title?: string | null;
+  source_filenames?: Record<string, string>;
+}) {
+  const { data } = await api.post<IncidentOut>("/api/incidents/from-group", body);
+  return data;
 }

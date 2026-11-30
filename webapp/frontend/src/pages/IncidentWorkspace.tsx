@@ -20,6 +20,7 @@ import {
 } from "../api/client";
 import { filesFromDrop } from "../api/uploadFiles";
 import BatchUploadPanel from "../components/incidents/BatchUploadPanel";
+import ExternalEvidenceSection from "../components/incidents/ExternalEvidenceSection";
 import FaultSectionView from "../components/incidents/FaultSectionView";
 import { buildIncidentStory, isReconstructionStale, type IncidentStory } from "../components/incidents/incidentStory";
 import {
@@ -369,6 +370,11 @@ export default function IncidentWorkspace() {
               <CauseSection cause={story.cause} />
               <ChecklistSection incidentId={incident.incident_id} items={story.checklist} onOpenDetails={openDetails} />
             </div>
+            <ExternalEvidenceSection
+              incidentId={incident.incident_id}
+              assessment={reconstruction?.physical_cause_evidence?.external_evidence}
+              onChanged={() => void handleReconstruct()}
+            />
             <RecordsSection incidentId={incident.incident_id} rows={story.records} episodes={episodes} />
           </>
         ) : (

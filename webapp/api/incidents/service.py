@@ -889,3 +889,22 @@ def import_evidence_csv(incident_id: str, text: str, created_by: Optional[str] =
         )
         created.append(evidence.evidence_id)
     return {"created_evidence_ids": created, "errors": adapter.errors}
+
+
+def create_incident_from_group(analysis_ids: list[str], title: Optional[str] = None,
+                               source_filenames: Optional[dict[str, str]] = None) -> Incident:
+    """One incident holding the records of a confirmed group. Records that
+    cannot be attached are left out and reported by the caller's next read."""
+    unique = list(dict.fromkeys(analysis_ids))
+    if not unique:
+        raise IncidentServiceError("analysis_ids is empty.", status_code=422)
+    records = [_unattached_record(a) for a in unique]
+    stations = sorted({r.station_name for r in records if r.station_name})
+    starts = sorted(r.record_start_iso for r in records if r.record_start_iso)
+    if not title:
+        title = f"Gangguan {' / '.join(stations[:3]) or 'tanpa nama GI'}" + (f" {starts[0][:16].replace('T', ' ')}" if starts else "")
+    incident = create_incident(title=title, station_name=stations[0] if len(stations) == 1 else None)
+    for analysis_id in unique:
+        attach_record(incident.incident_id, analysis_id=analysis_id,
+                      source_filename=(source_filenames or {}).get(analysis_id), override_warnings=True)
+    return get_incident(incident.incident_id)
