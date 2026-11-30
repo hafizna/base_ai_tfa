@@ -10,6 +10,13 @@ import numpy as np
 
 from .status_signals import is_protection_operate
 
+# A reclose onto a permanent fault trips again within a few cycles (SOTF or
+# zone 1, then the breaker). A close that carries load current and stays
+# closed this long, with no trip, lockout or refault, held to the end of the
+# record. That is NOT a successful reclose (rule F6.5: success needs the
+# reclaim time), so it is reported beside the outcome, never as it.
+MIN_HOLD_MS = float(os.getenv("TFA_AR_MIN_HOLD_MS", "300"))
+
 
 def record_sequence(payload, window):
     time_ms = np.asarray(payload.get("time", []), dtype=float) * 1000
@@ -79,7 +86,13 @@ def record_sequence(payload, window):
                 recovery["load_current_return_ms"].setdefault(event.phase, event.t_ms)
     return {
         "episode_count": len(episodes) + int(unrepresented_status_refault), "mechanical_close_confirmed": any(a["contact_close_ms"] is not None for a in attempts),
-        "restoration_outcome": outcome, "reclose_attempts": attempts, "pole_dead_on_ms": pole_dead_on, "refault_after_reclose": bool(refault or status_refault),
+        "restoration_outcome": outcome,
+        # Unknown outcome, but the close carried load and held this long to the
+        # end of the record (the longest such attempt); None otherwise.
+        "held_to_record_end_ms": max((a["held_to_record_end_ms"] for a in attempts
+                                      if a["held_to_record_end_ms"] is not None), default=None)
+            if outcome == "unknown" else None,
+        "reclose_attempts": attempts, "pole_dead_on_ms": pole_dead_on, "refault_after_reclose": bool(refault or status_refault),
         "refault_evidence": "waveform_after_reclose" if refault else "sotf_after_verified_close" if status_refault else None,
         "sotf_after_reclose": bool(sotf), "reclose_times_ms": closes,
         "sotf_trips": sotf, "timeline": timeline,
@@ -166,6 +179,11 @@ def _reclose_attempts(payload, window, time_ms, refaults, sotf):
                 for event in window.reclose_events):
             # The waveform close already watched the pole stay closed long enough.
             outcome = "successful"
+        held_ms = None
+        if outcome == "unknown" and close is not None and failure is None:
+            span = float(min(limit, time_ms[-1]) - close)
+            if span >= MIN_HOLD_MS and _current_returned(window, close, close + span):
+                held_ms = span
         episodes = [e for e in window.fault_episodes if e["inception_time_ms"] < anchor]
         attempts.append({"episode_index": episodes[-1]["episode_index"] if episodes else None,
                          "pole_dead_ms": dead, "command_ms": command, "contact_close_ms": close,
@@ -174,5 +192,17 @@ def _reclose_attempts(payload, window, time_ms, refaults, sotf):
                          "reclaim_time_ms": reclaim, "failure_ms": failure,
                          "all_pole_dead_ms": min((at for at in all_dead if anchor < at < limit), default=None),
                          "lockout_ms": min((at for at in lockouts if anchor <= at < limit), default=None),
-                         "outcome": outcome})
+                         "outcome": outcome,
+                         "held_to_record_end_ms": round(held_ms, 1) if held_ms is not None else None})
     return attempts, sorted(set(pole_dead))
+
+
+def _current_returned(window, close_ms, until_ms):
+    """Load current came back after the close, within the held interval. A
+    contact reading closed while no current flows does not show a hold."""
+    trace = getattr(window, "_analog_trace", None)
+    if not trace:
+        return False
+    margin = 2 * trace.cycle_ms
+    return any(event.kind == "current_return" and close_ms - margin <= event.t_ms <= until_ms
+               for event in trace.events)
