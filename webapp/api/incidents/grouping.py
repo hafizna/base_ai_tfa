@@ -40,8 +40,8 @@ CIGERELENG). Weaker readings are reported but never merged on their own:
   two faults.
 
 Clock drift is learned, not guessed: when the same two recorders disagree
-by the same amount (within ``CLOCK_LEARN_AGREE_S``) in at least
-``CLOCK_LEARN_MIN_EVENTS`` separate events, that offset is taken as the
+consistently (within ``CLOCK_LEARN_AGREE_S`` plus a slow drift rate) in at
+least ``CLOCK_LEARN_MIN_EVENTS`` separate faults, that offset is taken as the
 difference between their clocks, and every drift pair between them that fits
 it is accepted as ``clock_corrected_match``. The learned offsets are returned
 as ``clock_corrections`` for the operator to see.
@@ -71,7 +71,9 @@ TIME_ONLY_WINDOW_S = 1.0
 # CLOCK_LEARN_MIN_EVENTS separate events (more than an hour apart) show the
 # same offset within CLOCK_LEARN_AGREE_S.
 CLOCK_LEARN_MIN_EVENTS = 2
-CLOCK_LEARN_AGREE_S = 2.0
+CLOCK_LEARN_AGREE_S = 3.0
+CLOCK_DRIFT_RATE_S_PER_DAY = 0.5       # about 6 ppm, an unsynchronised RTC crystal
+CLOCK_EVENT_SEPARATION_S = 60.0
 _DRIFT_REASONS = ("far_end_clock_drift", "same_station_clock_drift")
 _MIN_STATION_KEY_LEN = 4
 # Header values left at a vendor default name no station or recorder: two
@@ -403,42 +405,58 @@ def _pair_offset(link: dict[str, Any], by_rid: dict[str, _Facts]) -> Optional[tu
 
 
 def _learn_clock_offsets(review: list[dict[str, Any]], by_rid: dict[str, _Facts]) -> dict[tuple[str, str], dict[str, Any]]:
-    """Recorder pairs whose clocks differ by the same amount in several
-    separate events. One event is never enough: a single drifted pair can
-    as well be two faults minutes apart."""
-    samples: dict[tuple[str, str], list[tuple[float, Optional[datetime]]]] = {}
+    """Recorder pairs whose clocks differ consistently across separate faults.
+
+    An unsynchronised recorder clock drifts slowly, so the offset between two
+    recorders may change from one fault to the next by at most
+    ``CLOCK_LEARN_AGREE_S`` plus ``CLOCK_DRIFT_RATE_S_PER_DAY`` per day between
+    them. A chain of at least ``CLOCK_LEARN_MIN_EVENTS`` separate faults (more
+    than ``CLOCK_EVENT_SEPARATION_S`` apart) that keeps within that bound is
+    taken as learned. One fault is never enough: a single drifted pair can as
+    well be two faults minutes apart."""
+    samples: dict[tuple[str, str], list[tuple[datetime, float, str]]] = {}
     for link in review:
         if link["reason"] not in _DRIFT_REASONS:
             continue
         found = _pair_offset(link, by_rid)
-        if found is None:
+        fault = by_rid[link["a"]].fault
+        if found is None or fault is None:
             continue
         pair, offset = found
-        samples.setdefault(pair, []).append((offset, by_rid[link["a"]].start))
+        samples.setdefault(pair, []).append((fault, offset, link["a"] + "|" + link["b"]))
 
     learned = {}
     for pair, items in samples.items():
-        items.sort(key=lambda x: x[0])
-        best: list[tuple[float, Optional[datetime]]] = []
-        for i, (offset, _) in enumerate(items):
-            cluster = [x for x in items[i:] if x[0] - offset <= CLOCK_LEARN_AGREE_S]
-            if len(cluster) > len(best):
-                best = cluster
+        try:
+            items.sort(key=lambda x: x[0])
+        except TypeError:
+            continue
+        best: list[tuple[datetime, float, str]] = []
+        for i in range(len(items)):
+            chain = [items[i]]
+            for item in items[i + 1:]:
+                last = chain[-1]
+                days = abs((_seconds(item[0], last[0]) or 0.0)) / 86400.0
+                if abs(item[1] - last[1]) <= CLOCK_LEARN_AGREE_S + CLOCK_DRIFT_RATE_S_PER_DAY * days:
+                    chain.append(item)
+            if len(chain) > len(best):
+                best = chain
         events: list[datetime] = []
-        for _, start in sorted(best, key=lambda x: (x[1] is None, x[1] or datetime.min)):
-            if start is None:
-                continue
-            if all(abs(_seconds(start, e) or 0.0) > 3600.0 for e in events):
-                events.append(start)
-        if len(events) >= CLOCK_LEARN_MIN_EVENTS:
-            offsets = sorted(x[0] for x in best)
-            learned[pair] = {
-                "offset_s": round(offsets[len(offsets) // 2], 3),
-                "events": len(events),
-                "first_event_iso": events[0].isoformat(),
-                "last_event_iso": events[-1].isoformat(),
-                "members": best,
-            }
+        for fault, _, _ in best:
+            if all(abs(_seconds(fault, e) or 0.0) > CLOCK_EVENT_SEPARATION_S for e in events):
+                events.append(fault)
+        if len(events) < CLOCK_LEARN_MIN_EVENTS:
+            continue
+        span_days = (_seconds(best[-1][0], best[0][0]) or 0.0) / 86400.0
+        rate = (best[-1][1] - best[0][1]) / span_days if span_days > 1.0 else None
+        learned[pair] = {
+            "offset_s": round(sorted(o for _, o, _ in best)[len(best) // 2], 3),
+            "drift_s_per_day": round(rate, 3) if rate is not None else None,
+            "events": len(events),
+            "first_event_iso": best[0][0].isoformat(),
+            "last_event_iso": best[-1][0].isoformat(),
+            "members": {key for _, _, key in best},
+        }
     return learned
 
 
@@ -449,8 +467,5 @@ def _learned_for(link: dict[str, Any], by_rid: dict[str, _Facts],
     found = _pair_offset(link, by_rid)
     if found is None or found[0] not in corrections:
         return None
-    pair, offset = found
-    learned = corrections[pair]
-    if abs(offset - learned["offset_s"]) > CLOCK_LEARN_AGREE_S:
-        return None
-    return learned
+    learned = corrections[found[0]]
+    return learned if link["a"] + "|" + link["b"] in learned["members"] else None

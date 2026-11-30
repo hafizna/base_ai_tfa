@@ -202,3 +202,15 @@ def test_inconsistent_offsets_are_not_learned():
         rec("b2", "GI JEKULO", "KUDUS 1", t1 + timedelta(minutes=7)),
     ])
     assert r["clock_corrections"] == []
+
+
+def test_slow_drift_across_weeks_is_learned():
+    t1 = T0 + timedelta(days=12)
+    r = propose_groups([
+        rec("a1", "GI KUDUS", "JEKULO 1", T0),
+        rec("b1", "GI JEKULO", "KUDUS 1", T0 + timedelta(seconds=134.4)),
+        rec("a2", "GI KUDUS", "JEKULO 1", t1),
+        rec("b2", "GI JEKULO", "KUDUS 1", t1 + timedelta(seconds=138.7)),
+    ])
+    assert groups_of(r) == [("a1", "b1"), ("a2", "b2")]
+    assert r["clock_corrections"][0]["drift_s_per_day"] is not None
