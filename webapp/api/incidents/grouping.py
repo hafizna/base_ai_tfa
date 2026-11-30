@@ -66,7 +66,7 @@ _MIN_STATION_KEY_LEN = 4
 _PLACEHOLDER_NAMES = {"NR", "STATIONNAME", "MICOM", "UNKNOWN", "STATION", "SUBSTATION", "RECORDER", "1"}
 
 ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match", "far_end_sld_relation")
-REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch")
+REVIEW_REASONS = ("far_end_clock_drift", "same_station_clock_drift", "time_only_coincident", "phase_mismatch")
 
 
 def _station_key(name: Optional[str]) -> str:
@@ -166,6 +166,12 @@ def _context_of(record: IncidentRecord, context: Optional[ContextRegistry]) -> d
     return {"gi_code": res.gi_code, "far_codes": frozenset(res.far_codes)}
 
 
+def _site(code: str) -> str:
+    """One substation complex: the 500/150/70 kV buses of one site carry the
+    same code with a voltage digit (KSGHN7 and KSGHN are both Kesugihan)."""
+    return re.sub(r"\d+$", "", code.split("@")[0])
+
+
 def _seconds(a: Optional[datetime], b: Optional[datetime]) -> Optional[float]:
     if a is None or b is None:
         return None
@@ -182,7 +188,7 @@ def _phases_compatible(a: set[str], b: set[str]) -> bool:
 def _link(a: _Facts, b: _Facts, context: Optional[ContextRegistry] = None) -> Optional[dict[str, Any]]:
     """The strongest reading that ties ``a`` and ``b`` to one fault, or None."""
     if a.gi_code and b.gi_code:
-        same_station = a.gi_code == b.gi_code
+        same_station = _site(a.gi_code) == _site(b.gi_code)
     else:
         same_station = same_station_name(a.station, b.station)
 
@@ -208,9 +214,12 @@ def _link(a: _Facts, b: _Facts, context: Optional[ContextRegistry] = None) -> Op
                    "phases_a": sorted(a.phases), "phases_b": sorted(b.phases)}
         return out
 
+    coded = bool(a.gi_code and b.gi_code)
     if same_station:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
             return reading("same_station_coincident")
+        if coded and abs(remainder) <= MAX_DRIFT_REVIEW_S and phases_ok:
+            return {"reason": "same_station_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
         return None
 
     line_match = _names_station(a.record, b.station) or _names_station(b.record, a.station)
@@ -221,6 +230,9 @@ def _link(a: _Facts, b: _Facts, context: Optional[ContextRegistry] = None) -> Op
         # between them: accept only on clocks that agree.
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
             return reading("far_end_sld_relation")
+        if abs(remainder) <= MAX_DRIFT_REVIEW_S and phases_ok:
+            return {"reason": "far_end_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h,
+                    "basis": "sld_relation"}
         return None
     if line_match:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:

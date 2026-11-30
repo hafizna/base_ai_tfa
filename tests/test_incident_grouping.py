@@ -157,3 +157,13 @@ def test_unrelated_gis_not_linked_by_registry():
         rec("b1", "GI UNGARAN", "BAY 1", T0 + timedelta(milliseconds=600)),
     ], CTX)
     assert groups_of(r) == [("a1",), ("b1",)]
+
+
+def test_coded_same_site_with_drift_goes_to_review():
+    ctx = ContextRegistry(names={"KSGHN": "Kesugihan", "KSGHN7": "GITET Kesugihan"}, relations=[])
+    r = propose_groups([
+        rec("a1", "GITET KESUGIHAN", "TASIK 1", T0),
+        rec("b1", "GI KESUGIHAN", "GOMBONG 1", T0 + timedelta(minutes=19)),
+    ], ctx)
+    assert groups_of(r) == [("a1",), ("b1",)]
+    assert r["review_links"][0]["reason"] == "same_station_clock_drift"
