@@ -115,6 +115,8 @@ def _reclose_row(row: dict[str, Any], episode: FaultEpisode, records_by_id: dict
     where = (f" (rekaman {_name(capture)})" if capture is not None
              else f" (terlihat di {source['station']})" if source.get("station") else "")
     status = {"successful": "berhasil", "failed": "gagal"}.get(outcome, "terekam, reclaim belum terverifikasi")
+    if outcome == "successful" and facts.get("reclose_outcome_basis") == "held_to_record_end":
+        status = "berhasil sampai akhir rekaman, reclaim belum terverifikasi"
     row["title"] = f"{mode}, reclose {status}{after if outcome else ''}{where}"
     if capture is not None:
         row["evidence"] = [

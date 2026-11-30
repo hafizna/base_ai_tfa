@@ -941,6 +941,14 @@ def extract_ml_features(payload: dict, relay_type: str = "21", *, event_window=N
     # verdicts even when the breaker never physically reclosed.
     sequence = window.sequence or {}
     ar_result = {"successful": True, "failed": False}.get(sequence.get("restoration_outcome"))
+    digital["digital_ar_status_basis"] = sequence.get("restoration_basis") if ar_result is not None else None
+    if ar_result is None and sequence.get("held_to_record_end_ms"):
+        # The close carried load and held to the end of the record with no
+        # trip, SOTF, lockout or refault. Counted as a successful reclose for
+        # the model and labels (agreed 2026-11-30), marked as such: the
+        # reclaim time itself was not observed.
+        ar_result = True
+        digital["digital_ar_status_basis"] = "held_to_record_end"
     digital["digital_ar_status"] = ar_result
     attempts = sequence.get("reclose_attempts") or []
     digital["digital_ar_dead_time_ms"] = attempts[0]["dead_time_ms"] if attempts else None

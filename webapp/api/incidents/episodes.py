@@ -90,6 +90,11 @@ def _reclose_outcome(record: IncidentRecord) -> Optional[str]:
     return None
 
 
+def _held_to_record_end(record: IncidentRecord) -> bool:
+    sequence = ((record.canonical_snapshot or {}).get("event_window") or {}).get("sequence") or {}
+    return bool(sequence.get("held_to_record_end_ms"))
+
+
 def _in_record_dead_time_s(record: IncidentRecord) -> Optional[float]:
     """The dead time of a reclose inside the record (trip to close)."""
     for event in reversed(_verified_reclose_events(record)):
@@ -322,6 +327,12 @@ def group_episodes(
         if closed_by is not None:
             # This episode's reclose succeeded but did not hold.
             sequence_facts["refault_after_reclose_s"] = (closed_by.metrics or {}).get("seconds_after_reclose")
+        elif reclose_outcome is None and any(_held_to_record_end(r) for r in main):
+            # The close carried load and held to the end of its record, and no
+            # later record in the incident shows a refault: counted as
+            # successful (agreed 2026-11-30), with the basis kept.
+            reclose_outcome = "successful"
+            sequence_facts["reclose_outcome_basis"] = "held_to_record_end"
         other_recorders = _other_recorders(main, others, relationships, axis)
         if other_recorders:
             sequence_facts["other_recorders"] = other_recorders

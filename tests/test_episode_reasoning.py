@@ -48,7 +48,9 @@ def test_the_reclose_captured_in_its_own_file_completes_the_trip_row(service):
     assert rows["phases"]["title"].startswith("S-T")
     assert rows["trip_path"]["title"] == "Z1, seketika"
     trip_reclose = rows["trip_reclose"]
-    assert "reclose terekam, reclaim belum terverifikasi" in trip_reclose["title"]
+    # The close held to the end of its own record and nothing later refaulted:
+    # counted as successful (decision 2026-11-30), and the title says on what.
+    assert "reclose berhasil sampai akhir rekaman, reclaim belum terverifikasi" in trip_reclose["title"]
     assert trip_reclose["title"].endswith(")")  # names the reclose record
     assert "F6.5" in trip_reclose["rules"]
     assert rows["cause"]["label"] == "Penyebab"
