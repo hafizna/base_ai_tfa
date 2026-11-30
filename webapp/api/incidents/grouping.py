@@ -65,7 +65,8 @@ REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch
 
 def _station_key(name: Optional[str]) -> str:
     text = re.sub(r"\s+", " ", str(name or "").strip().upper())
-    text = re.sub(r"^(GITET|GIS|GI)\b\s*", "", text)
+    text = re.sub(r"\b\d+\s*KV\b", " ", text)                 # "GI 150KV KEBUMEN", "150kV GI Kalibakal"
+    text = re.sub(r"\b(GITET|GIS|GI|ULTG)\b", " ", text)
     key = re.sub(r"[^A-Z0-9]", "", text)
     return "" if key in _PLACEHOLDER_NAMES else key
 
