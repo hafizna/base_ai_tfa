@@ -1091,9 +1091,9 @@ def classify_file(cfg_path: str) -> ClassificationResult:
                 evidence=(
                     f"Classifier ML (kalibrasi T={CALIBRATION_TEMPERATURE:g}, plafon {_ml_ceiling:.0%}): "
                     f"{pred} ({confidence:.0%}){reclose_note}  "
-                    f"dur={row.get('fault_duration_ms', 0):.0f}ms  "
-                    f"peak_i={_peak_i:.0f}A  "
-                    f"i0/i1={row.get('i0_i1_ratio', 0):.2f}  "
+                    f"dur={_fmt_num(row.get('fault_duration_ms'), '.0f')}ms  "
+                    f"peak_i={_fmt_num(_peak_i, '.0f')}A  "
+                    f"i0/i1={_fmt_num(row.get('i0_i1_ratio'), '.2f')}  "
                     f"zone={row.get('zone_operated', '?')}"
                     + _margin_note
                     + _ambiguity_note
@@ -1120,9 +1120,9 @@ def classify_file(cfg_path: str) -> ClassificationResult:
                 rule_name="petir_decision_tree",
                 evidence=(
                     f"Classifier ML: pola transien terdeteksi (prob={confidence:.0%})  "
-                    f"dur={row.get('fault_duration_ms', 0):.0f}ms  "
+                    f"dur={_fmt_num(row.get('fault_duration_ms'), '.0f')}ms  "
                     f"fault_count={row.get('fault_count', '?')}  "
-                    f"i0/i1={row.get('i0_i1_ratio', 0):.2f}  |  "
+                    f"i0/i1={_fmt_num(row.get('i0_i1_ratio'), '.2f')}  |  "
                     f"Estimasi penyebab (heuristik): {likelihoods}  |  "
                     f"Catatan: karakteristik gelombang PETIR/Layang/Hewan/Benda Asing serupa "
                     f"— konfirmasi via data cuaca atau inspeksi lapangan."
@@ -1145,7 +1145,7 @@ def classify_file(cfg_path: str) -> ClassificationResult:
                 rule_name="petir_decision_tree_non_petir",
                 evidence=(
                     f"Classifier ML: pola waveform tidak khas petir (prob_transien={confidence_transient:.0%})  "
-                    f"dur={row.get('fault_duration_ms', 0):.0f}ms  "
+                    f"dur={_fmt_num(row.get('fault_duration_ms'), '.0f')}ms  "
                     f"fault_count={row.get('fault_count', '?')}  |  "
                     f"Estimasi penyebab (heuristik): {likelihoods}  |  "
                     f"Catatan: data latih non-PETIR terbatas — konfirmasi penyebab via"

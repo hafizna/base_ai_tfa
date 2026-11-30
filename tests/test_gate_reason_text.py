@@ -84,3 +84,13 @@ def test_no_usable_current_is_not_a_voltage_loss_capture():
         w[200:] *= 0.3
     result = detect_fault_presence(_payload(*i, *v))
     assert not result.is_fault and result.capture_kind is None
+
+
+def test_ml_evidence_text_tolerates_missing_features():
+    import re
+    from pathlib import Path
+    text = Path("models/predict.py").read_text(encoding="utf-8")
+    # A feature present with value None must not reach a numeric format spec.
+    assert not re.search(r"\{row\.get\('[a-z0-9_]+', 0\):\.\d+f\}", text)
+    from models.predict import _fmt_num
+    assert _fmt_num(None, ".2f") == "-"
