@@ -19,7 +19,11 @@ produced both:
   of one record names the other substation, and the fault starts agree
   within ``MAX_CLOCK_REMAINDER_S`` after a whole time-zone offset.
 
-Two weaker readings are reported but never merged on their own:
+Station names match on the full name or a PLN short code ("CGRLG" for
+CIGERELENG). Weaker readings are reported but never merged on their own:
+
+- ``phase_mismatch``: a same-station or far-end match whose two records
+  read different fault phases (a wrongly mapped channel, or two faults).
 
 - ``far_end_clock_drift``: the line names match and the fault phases agree,
   but the clocks disagree by more than ``MAX_CLOCK_REMAINDER_S`` (up to
@@ -47,37 +51,72 @@ from core.clock_offsets import MAX_CLOCK_REMAINDER_S, split_clock_offset
 from .models import IncidentRecord
 from .time_axis import _axis_origin_s, clock_group, fault_phases, fault_start_s, own_start, station_of
 
-SAME_RECORDER_WINDOW_S = 120.0
+SAME_RECORDER_WINDOW_S = 600.0
 MAX_DRIFT_REVIEW_S = 3600.0
-TIME_ONLY_WINDOW_S = 0.05
+TIME_ONLY_WINDOW_S = 1.0
 _MIN_STATION_KEY_LEN = 4
+# Header values left at a vendor default name no station or recorder: two
+# records carrying them share nothing but the default.
+_PLACEHOLDER_NAMES = {"NR", "STATIONNAME", "MICOM", "UNKNOWN", "STATION", "SUBSTATION", "RECORDER", "1"}
 
 ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match")
-REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident")
+REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch")
 
 
 def _station_key(name: Optional[str]) -> str:
     text = re.sub(r"\s+", " ", str(name or "").strip().upper())
     text = re.sub(r"^(GITET|GIS|GI)\b\s*", "", text)
-    return re.sub(r"[^A-Z0-9]", "", text)
+    key = re.sub(r"[^A-Z0-9]", "", text)
+    return "" if key in _PLACEHOLDER_NAMES else key
 
 
-def _line_text(record: IncidentRecord) -> str:
-    """Everything that may name the line: bay, recorder id, file name."""
+def _recorder(record: IncidentRecord) -> Optional[str]:
+    """The recorder (clock) identity, or None when the header names its
+    station only by a vendor default."""
+    group = clock_group(record)
+    if group is None:
+        return None
+    station = group.split(" | ", 1)[0]
+    return group if _station_key(station) else None
+
+
+def _is_abbreviation(code: str, full: str) -> bool:
+    """Whether ``code`` is a PLN-style short code of ``full``: same first
+    letter, its letters appear in order in ``full`` ("CGRLG" for CIGERELENG,
+    "BMAYU" for BUMIAYU, "PRATU" for PELABUHANRATU)."""
+    if len(code) < _MIN_STATION_KEY_LEN or len(code) >= len(full) or code[0] != full[0]:
+        return False
+    it = iter(full)
+    return all(ch in it for ch in code)
+
+
+def same_station_name(a: Optional[str], b: Optional[str]) -> bool:
+    ka, kb = _station_key(a), _station_key(b)
+    if not ka or not kb:
+        return False
+    return ka == kb or _is_abbreviation(ka, kb) or _is_abbreviation(kb, ka)
+
+
+def _line_tokens(record: IncidentRecord) -> list[str]:
+    """Words that may name the line: bay, recorder id, file name."""
     meta = (record.canonical_snapshot or {}).get("source_metadata") or {}
     parts = [record.bay_name, meta.get("rec_dev_id"), record.relay_id, meta.get("bay_name"), record.source_filename]
-    return re.sub(r"[^A-Z0-9]", "", " ".join(str(p or "") for p in parts).upper())
+    text = " ".join(str(p or "") for p in parts).upper()
+    return [t for t in re.split(r"[^A-Z]+", text) if len(t) >= _MIN_STATION_KEY_LEN]
 
 
 def _names_station(record: IncidentRecord, station: str) -> bool:
+    """Whether the record's line naming points at ``station`` (full name or
+    short code), other than the record's own substation."""
     key = _station_key(station)
     if len(key) < _MIN_STATION_KEY_LEN:
         return False
-    text = _line_text(record)
-    own = _station_key(station_of(record) or record.station_name)
-    if own and own == key:
+    if same_station_name(station_of(record) or record.station_name, station):
         return False
-    return key in text
+    tokens = _line_tokens(record)
+    if key in "".join(tokens):
+        return True
+    return any(t == key or _is_abbreviation(t, key) for t in tokens)
 
 
 @dataclass
@@ -99,7 +138,7 @@ def _facts(record: IncidentRecord) -> _Facts:
         record=record,
         rid=record.analysis_id,
         station=station_of(record) or (record.station_name or ""),
-        recorder=clock_group(record),
+        recorder=_recorder(record),
         start=start,
         fault=fault,
         phases=fault_phases(record),
@@ -121,7 +160,7 @@ def _phases_compatible(a: set[str], b: set[str]) -> bool:
 
 def _link(a: _Facts, b: _Facts) -> Optional[dict[str, Any]]:
     """The strongest reading that ties ``a`` and ``b`` to one fault, or None."""
-    same_station = bool(_station_key(a.station)) and _station_key(a.station) == _station_key(b.station)
+    same_station = same_station_name(a.station, b.station)
 
     if a.recorder is not None and a.recorder == b.recorder:
         gap = _seconds(b.start, a.start)
@@ -130,25 +169,35 @@ def _link(a: _Facts, b: _Facts) -> Optional[dict[str, Any]]:
         return None
 
     difference = _seconds(a.fault, b.fault)
-    if difference is None or not _phases_compatible(a.phases, b.phases):
+    if difference is None:
         return None
     remainder, zone = split_clock_offset(difference)
     zone_h = (zone / 3600.0) if zone else None
+    phases_ok = _phases_compatible(a.phases, b.phases)
+    # Ends of one line can read different fault phases when a channel is
+    # mapped wrongly (an external DFR, a swapped CT), so a phase mismatch
+    # sends an otherwise matching pair to review instead of dropping it.
+    def reading(reason: str) -> dict[str, Any]:
+        out = {"reason": reason, "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
+        if not phases_ok:
+            out = {**out, "reason": "phase_mismatch", "matched_as": reason,
+                   "phases_a": sorted(a.phases), "phases_b": sorted(b.phases)}
+        return out
 
     if same_station:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
-            return {"reason": "same_station_coincident", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
+            return reading("same_station_coincident")
         return None
 
     line_match = _names_station(a.record, b.station) or _names_station(b.record, a.station)
     if line_match:
         if abs(remainder) <= MAX_CLOCK_REMAINDER_S:
-            return {"reason": "far_end_line_match", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
-        if abs(remainder) <= MAX_DRIFT_REVIEW_S:
+            return reading("far_end_line_match")
+        if abs(remainder) <= MAX_DRIFT_REVIEW_S and phases_ok:
             return {"reason": "far_end_clock_drift", "clock_offset_s": round(remainder, 3), "zone_offset_h": zone_h}
         return None
 
-    if abs(difference) <= TIME_ONLY_WINDOW_S:
+    if abs(difference) <= TIME_ONLY_WINDOW_S and phases_ok:
         return {"reason": "time_only_coincident", "clock_offset_s": round(difference, 3), "zone_offset_h": None}
     return None
 

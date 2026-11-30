@@ -54,19 +54,36 @@ def test_drifted_far_end_needs_review_not_merged():
 def test_unrelated_stations_coincident_only_flagged():
     r = propose_groups([
         rec("a1", "GI KUDUS", "JEKULO 1", T0),
-        rec("c1", "GI UNGARAN", "PEDAN 2", T0 + timedelta(milliseconds=10)),
+        rec("c1", "GI UNGARAN", "PEDAN 2", T0 + timedelta(milliseconds=600)),
     ])
     assert groups_of(r) == [("a1",), ("c1",)]
     assert r["review_links"][0]["reason"] == "time_only_coincident"
 
 
-def test_incompatible_phases_not_linked():
+def test_incompatible_phases_go_to_review():
     r = propose_groups([
         rec("a1", "GI KUDUS", "JEKULO 1", T0, phases=("A",)),
         rec("b1", "GI JEKULO", "KUDUS 1", T0, phases=("B",)),
     ])
     assert groups_of(r) == [("a1",), ("b1",)]
-    assert r["review_links"] == []
+    link = r["review_links"][0]
+    assert link["reason"] == "phase_mismatch" and link["matched_as"] == "far_end_line_match"
+
+
+def test_pln_short_code_matches_far_end():
+    r = propose_groups([
+        rec("a1", "GI CIGERELENG", "1", T0, bay=None),
+        rec("b1", "GI CIBEUREUM", "CGRLG 2", T0 + timedelta(milliseconds=20)),
+    ])
+    assert groups_of(r) == [("a1", "b1")]
+
+
+def test_short_code_station_is_same_station():
+    r = propose_groups([
+        rec("a1", "GI BUMIAYU", "KALIBAKAL 1-2", T0),
+        rec("b1", "GI BMAYU", "2", T0 + timedelta(milliseconds=300)),
+    ])
+    assert groups_of(r) == [("a1", "b1")]
 
 
 def test_same_station_relay_and_dfr():
@@ -85,3 +102,11 @@ def test_group_key_is_order_independent():
     k1 = propose_groups(records)["groups"][0]["group_key"]
     k2 = propose_groups(list(reversed(records)))["groups"][0]["group_key"]
     assert k1 == k2
+
+
+def test_placeholder_header_is_not_a_recorder():
+    r = propose_groups([
+        rec("a1", "Station name", "Object name_0", T0),
+        rec("a2", "Station name", "Object name_0", T0 + timedelta(seconds=5)),
+    ])
+    assert groups_of(r) == [("a1",), ("a2",)]
