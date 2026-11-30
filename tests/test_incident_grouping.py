@@ -54,7 +54,7 @@ def test_drifted_far_end_needs_review_not_merged():
 def test_unrelated_stations_coincident_only_flagged():
     r = propose_groups([
         rec("a1", "GI KUDUS", "JEKULO 1", T0),
-        rec("c1", "GI UNGARAN", "PEDAN 2", T0 + timedelta(milliseconds=10)),
+        rec("c1", "GI UNGARAN", "PEDAN 2", T0 + timedelta(milliseconds=600)),
     ])
     assert groups_of(r) == [("a1",), ("c1",)]
     assert r["review_links"][0]["reason"] == "time_only_coincident"
@@ -102,3 +102,11 @@ def test_group_key_is_order_independent():
     k1 = propose_groups(records)["groups"][0]["group_key"]
     k2 = propose_groups(list(reversed(records)))["groups"][0]["group_key"]
     assert k1 == k2
+
+
+def test_placeholder_header_is_not_a_recorder():
+    r = propose_groups([
+        rec("a1", "Station name", "Object name_0", T0),
+        rec("a2", "Station name", "Object name_0", T0 + timedelta(seconds=5)),
+    ])
+    assert groups_of(r) == [("a1",), ("a2",)]

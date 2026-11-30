@@ -51,10 +51,13 @@ from core.clock_offsets import MAX_CLOCK_REMAINDER_S, split_clock_offset
 from .models import IncidentRecord
 from .time_axis import _axis_origin_s, clock_group, fault_phases, fault_start_s, own_start, station_of
 
-SAME_RECORDER_WINDOW_S = 120.0
+SAME_RECORDER_WINDOW_S = 600.0
 MAX_DRIFT_REVIEW_S = 3600.0
-TIME_ONLY_WINDOW_S = 0.05
+TIME_ONLY_WINDOW_S = 1.0
 _MIN_STATION_KEY_LEN = 4
+# Header values left at a vendor default name no station or recorder: two
+# records carrying them share nothing but the default.
+_PLACEHOLDER_NAMES = {"NR", "STATIONNAME", "MICOM", "UNKNOWN", "STATION", "SUBSTATION", "RECORDER", "1"}
 
 ACCEPTED_REASONS = ("same_recorder_sequence", "same_station_coincident", "far_end_line_match")
 REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch")
@@ -63,7 +66,18 @@ REVIEW_REASONS = ("far_end_clock_drift", "time_only_coincident", "phase_mismatch
 def _station_key(name: Optional[str]) -> str:
     text = re.sub(r"\s+", " ", str(name or "").strip().upper())
     text = re.sub(r"^(GITET|GIS|GI)\b\s*", "", text)
-    return re.sub(r"[^A-Z0-9]", "", text)
+    key = re.sub(r"[^A-Z0-9]", "", text)
+    return "" if key in _PLACEHOLDER_NAMES else key
+
+
+def _recorder(record: IncidentRecord) -> Optional[str]:
+    """The recorder (clock) identity, or None when the header names its
+    station only by a vendor default."""
+    group = clock_group(record)
+    if group is None:
+        return None
+    station = group.split(" | ", 1)[0]
+    return group if _station_key(station) else None
 
 
 def _is_abbreviation(code: str, full: str) -> bool:
@@ -124,7 +138,7 @@ def _facts(record: IncidentRecord) -> _Facts:
         record=record,
         rid=record.analysis_id,
         station=station_of(record) or (record.station_name or ""),
-        recorder=clock_group(record),
+        recorder=_recorder(record),
         start=start,
         fault=fault,
         phases=fault_phases(record),
