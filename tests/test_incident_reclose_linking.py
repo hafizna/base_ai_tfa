@@ -343,3 +343,12 @@ def test_energization_index_is_where_the_line_comes_alive():
     idx = _energization_after_dead_start(_ShimRecord(payload))
     assert idx is not None
     assert T[idx] == pytest.approx(0.3, abs=0.5 / FREQ)
+
+
+def test_a_held_reclose_followed_by_a_refault_is_not_successful(service):
+    # bringin_like_sequence: the reclose record holds to its end, then a later
+    # record refaults. The hold must not turn into a success.
+    incident, recon, _ = _reconstruct(service, bringin_like_sequence(True))
+    first = service.get_episodes(incident.incident_id)[0]
+    assert first.reclose_outcome is None
+    assert "reclose_outcome_basis" not in (first.observed_facts or {})
