@@ -16,6 +16,12 @@ from .status_signals import is_protection_operate
 # record. That is NOT a successful reclose (rule F6.5: success needs the
 # reclaim time), so it is reported beside the outcome, never as it.
 MIN_HOLD_MS = float(os.getenv("TFA_AR_MIN_HOLD_MS", "300"))
+# After a close, current below this fraction of the prefault load, with the
+# voltage back, is line charging current, not load: the line is energized from
+# this end but the far end has not closed (or failed to). On an overhead line
+# (SUTT) charging is a few A per 10 km against hundreds of A of load. A cable
+# (SKTT) charges far more, but SKTT carries no auto-reclose.
+LOAD_RETURN_FRACTION = float(os.getenv("TFA_LOAD_RETURN_FRACTION", "0.25"))
 
 
 def record_sequence(payload, window):
@@ -81,9 +87,25 @@ def record_sequence(payload, window):
                            and span.end_ms - span.start_ms >= 2 * trace.cycle_ms), None)
             if normal is not None:
                 recovery["voltage_recovered_ms"][phase] = normal.start_ms
+        charging = {}
         for event in trace.events:
             if event.kind == "current_return" and event.t_ms >= first_close - 2 * trace.cycle_ms:
-                recovery["load_current_return_ms"].setdefault(event.phase, event.t_ms)
+                if _is_load(window, event.phase, event.value):
+                    recovery["load_current_return_ms"].setdefault(event.phase, event.t_ms)
+                else:
+                    charging.setdefault(event.phase, event.value)
+        if charging:
+            recovery["charging_only_a"] = {p: a for p, a in charging.items()
+                                           if p not in recovery["load_current_return_ms"]}
+        voltage_back = set(recovery["voltage_recovered_ms"])
+        load_back = set(recovery["load_current_return_ms"])
+        # The far end's reclose decides whether load returns: voltage back with
+        # no load means this end closed and the far end did not (yet).
+        recovery["restoration_state"] = (
+            "load_restored" if load_back
+            else "energized_no_load" if voltage_back or recovery.get("charging_only_a")
+            else "not_restored"
+        )
     return {
         "episode_count": len(episodes) + int(unrepresented_status_refault), "mechanical_close_confirmed": any(a["contact_close_ms"] is not None for a in attempts),
         "restoration_outcome": outcome,
@@ -197,12 +219,31 @@ def _reclose_attempts(payload, window, time_ms, refaults, sotf):
     return attempts, sorted(set(pole_dead))
 
 
+def _load_reference(window):
+    trace = getattr(window, "_analog_trace", None)
+    if not trace:
+        return {}
+    # A record that starts with the line dead has no prefault load to compare.
+    if (trace.reference or {}).get("starts_dead"):
+        return {}
+    return {p: v for p, v in ((trace.reference or {}).get("load_current") or {}).items() if v}
+
+
+def _is_load(window, phase, amps):
+    reference = _load_reference(window).get(phase)
+    if reference is None or amps is None:
+        return True          # nothing to compare against: any returned current counts
+    return amps >= LOAD_RETURN_FRACTION * reference
+
+
 def _current_returned(window, close_ms, until_ms):
     """Load current came back after the close, within the held interval. A
-    contact reading closed while no current flows does not show a hold."""
+    contact reading closed while no current flows, or only charging current
+    flows, does not show the reclose held."""
     trace = getattr(window, "_analog_trace", None)
     if not trace:
         return False
     margin = 2 * trace.cycle_ms
     return any(event.kind == "current_return" and close_ms - margin <= event.t_ms <= until_ms
+               and _is_load(window, event.phase, event.value)
                for event in trace.events)

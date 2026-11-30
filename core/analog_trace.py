@@ -566,6 +566,7 @@ def trace_payload(payload: dict) -> Optional[AnalogTrace]:
         "current_unit": current_unit,
         "voltage_unit": voltage_unit,
         "load_current": {p: _round(v) for p, v in load.items()},
+        "starts_dead": bool(starts_dead),     # load_current then is the energized level, not prefault
         "nominal_voltage": {p: _round(v, 3) for p, v in nominal_v.items()},
         "none_threshold": _round(none_thr),
         "high_threshold": _round(high_thr),
