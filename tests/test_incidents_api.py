@@ -237,3 +237,44 @@ def test_reconstruction_carries_external_evidence(client):
     assert resp.status_code == 200
     ext = resp.json()["physical_cause_evidence"]["external_evidence"]
     assert ext["incident_root_cause"] == "PETIR" and ext["root_cause_basis"] == ["P-9"]
+
+
+def _cfg_dat(station: str, dev: str, start: str, n: int = 400):
+    import numpy as np
+    cfg = "\n".join([
+        f"{station},{dev},1999", "4,4A,0D",
+        "1,IA,A,,A,1.0,0.0,0.0,-99999,99999,1,1,P",
+        "2,IB,B,,A,1.0,0.0,0.0,-99999,99999,1,1,P",
+        "3,IC,C,,A,1.0,0.0,0.0,-99999,99999,1,1,P",
+        "4,VA,A,,kV,0.01,0.0,0.0,-99999,99999,1,1,P",
+        "50", "1", f"1000,{n}", start, start, "ASCII", "1",
+    ])
+    rows = []
+    for i in range(n):
+        amp = 3000 if 100 <= i < 160 else 300
+        w = 2 * np.pi * 50 * i / 1000
+        rows.append(f"{i + 1},{i * 1000},{int(amp * np.sin(w))},{int(300 * np.sin(w - 2.09))},"
+                    f"{int(300 * np.sin(w + 2.09))},{int((3000 if 100 <= i < 160 else 8000) * np.sin(w))}")
+    return cfg.encode(), "\n".join(rows).encode()
+
+
+def test_ingest_propose_and_create_from_group(client):
+    files = []
+    for name, (station, dev, start) in {
+        "A/kudus": ("GI KUDUS", "JEKULO 1", "01/03/2026,14:20:00.000000"),
+        "B/jekulo": ("GI JEKULO", "KUDUS 1", "01/03/2026,14:20:00.020000"),
+        "C/other": ("GI UNGARAN", "PEDAN 2", "05/03/2026,09:00:00.000000"),
+    }.items():
+        cfg, dat = _cfg_dat(station, dev, start)
+        files += [("files", (f"{name}.cfg", cfg, "text/plain")), ("files", (f"{name}.dat", dat, "text/plain"))]
+    resp = client.post("/api/incidents/ingest-propose", files=files)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body["records"]) == 3 and body["errors"] == []
+    multi = [g for g in body["groups"] if len(g["analysis_ids"]) == 2]
+    assert len(multi) == 1
+    assert client.get("/api/incidents").json() == []                    # nothing attached yet
+    created = client.post("/api/incidents/from-group", json={"analysis_ids": multi[0]["analysis_ids"]})
+    assert created.status_code == 200, created.text
+    assert len(created.json()["record_ids"]) == 2
+    assert "KUDUS" in created.json()["title"].upper()

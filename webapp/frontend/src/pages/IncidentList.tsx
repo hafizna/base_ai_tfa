@@ -13,6 +13,7 @@ import {
 } from "../api/client";
 import { filesFromDrop, keepSupported } from "../api/uploadFiles";
 import { BAY_TYPE_OPTIONS } from "../components/incidents/bayTypes";
+import GroupingPanel from "../components/incidents/GroupingPanel";
 import { formatDate, isoToMs, readFacts } from "../components/incidents/incidentStory";
 import { useMultiComtradeEnabled } from "../hooks/useFeatureFlags";
 import styles from "./IncidentList.module.css";
@@ -62,6 +63,7 @@ export default function IncidentList() {
   const [progress, setProgress] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [bayType, setBayType] = useState<"" | AssetType>("");
+  const [groupingOpen, setGroupingOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
@@ -178,9 +180,16 @@ export default function IncidentList() {
             gangguan ulang. Urutan kejadian disusun otomatis dari rekamannya.
           </p>
         </div>
-        <button type="button" className={styles.secondaryButton} onClick={() => setShowCreate(true)}>
-          + Insiden kosong
-        </button>
+        <div className={styles.headerActions}>
+          {multiComtradeEnabled && (
+            <button type="button" className={styles.secondaryButton} onClick={() => setGroupingOpen(true)}>
+              Folder banyak kejadian
+            </button>
+          )}
+          <button type="button" className={styles.secondaryButton} onClick={() => setShowCreate(true)}>
+            + Insiden kosong
+          </button>
+        </div>
       </header>
 
       {multiComtradeEnabled && (
@@ -303,6 +312,15 @@ export default function IncidentList() {
             </button>
           ))}
         </div>
+      )}
+
+      {groupingOpen && (
+        <GroupingPanel
+          onClose={() => {
+            setGroupingOpen(false);
+            void load();
+          }}
+        />
       )}
 
       {showCreate && (

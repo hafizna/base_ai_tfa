@@ -149,6 +149,35 @@ async def propose_groups(body: ProposeGroupsRequest):
         _handle(exc)
 
 
+class FromGroupRequest(BaseModel):
+    analysis_ids: list[str] = Field(..., min_length=1)
+    title: Optional[str] = None
+    source_filenames: Optional[dict[str, str]] = None
+
+
+@router.post("/ingest-propose")
+async def ingest_propose(files: list[UploadFile] = File(...)):
+    """Analyse a folder of records from many bays and propose incident groups.
+    Nothing is attached: each confirmed group becomes an incident through
+    POST /from-group."""
+    _require_multi_comtrade_enabled()
+    from ..incidents.batch_upload import UploadedFile, ingest_and_propose
+    uploaded = [UploadedFile(filename=f.filename or "upload.bin", content_type=f.content_type, data=await f.read()) for f in files]
+    return await run_in_threadpool(ingest_and_propose, uploaded)
+
+
+@router.post("/from-group")
+async def create_from_group(body: FromGroupRequest):
+    """Create one incident from a confirmed proposed group."""
+    _require_multi_comtrade_enabled()
+    try:
+        incident = await run_in_threadpool(incident_service.create_incident_from_group, body.analysis_ids,
+                                           body.title, body.source_filenames)
+    except IncidentServiceError as exc:
+        _handle(exc)
+    return incident.to_dict()
+
+
 # --- Incident CRUD ------------------------------------------------------------
 
 @router.post("")
