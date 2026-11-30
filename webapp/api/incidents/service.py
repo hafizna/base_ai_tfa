@@ -420,10 +420,18 @@ def add_evidence(
     observed_at_iso: Optional[str] = None,
     attachment_name: Optional[str] = None,
     created_by: Optional[str] = None,
+    claim: Optional[dict[str, Any]] = None,
 ) -> IncidentEvidence:
+    from .external_evidence import ClaimError, validate_claim
+
     incident = get_incident(incident_id)
     if evidence_type not in EVIDENCE_TYPES:
         raise IncidentServiceError(f"Unknown evidence_type '{evidence_type}'.")
+    if claim is not None:
+        try:
+            claim = validate_claim(claim)
+        except ClaimError as exc:
+            raise IncidentServiceError(str(exc), status_code=422)
 
     now = _now_iso()
     evidence = IncidentEvidence(
@@ -438,6 +446,7 @@ def add_evidence(
         attachment_name=attachment_name,
         created_by=created_by,
         created_at=now,
+        claim=claim,
     )
     incident_storage.create_incident_evidence(evidence)
 
@@ -695,6 +704,13 @@ def reconstruct(
         same_bay_override_operator=same_bay_override_operator,
     )
 
+    from .external_evidence import assess_external, claims_from_evidence
+
+    reconstruction.physical_cause_evidence["external_evidence"] = assess_external(
+        claims_from_evidence(incident_storage.list_incident_evidence(incident_id)),
+        reconstruction.physical_cause_evidence.get("incident_cause_assessment"),
+    )
+
     incident_storage.replace_timeline_events(incident_id, timeline_events)
     incident_storage.replace_relationships(incident_id, relationships)
     incident_storage.replace_episodes(incident_id, episodes)
@@ -848,3 +864,28 @@ def propose_incident_groups(analysis_ids: list[str]) -> dict[str, Any]:
     if not unique:
         raise IncidentServiceError("analysis_ids is empty.", status_code=422)
     return propose_groups([_unattached_record(a) for a in unique], load_context())
+
+
+def import_evidence_csv(incident_id: str, text: str, created_by: Optional[str] = None) -> dict[str, Any]:
+    """Attach every valid claim in a unit's CSV export as evidence. Rows that
+    fail validation are reported, not attached."""
+    from .external_evidence import EVIDENCE_TYPE_FOR_SOURCE, ManualImportAdapter
+
+    get_incident(incident_id)
+    adapter = ManualImportAdapter(text)
+    claims = adapter.fetch()
+    created = []
+    for claim in claims:
+        evidence = add_evidence(
+            incident_id,
+            evidence_type=EVIDENCE_TYPE_FOR_SOURCE.get(claim["source_system"], "EXTERNAL_SYSTEM"),
+            source=claim["source_system"],
+            description=f"{claim['kind']} from {claim['source_system']}" + (f" ({claim['source_ref']})" if claim.get("source_ref") else ""),
+            value=claim["value"],
+            confidence="CONFIRMED" if claim["status"] == "CONFIRMED" else "UNKNOWN",
+            observed_at_iso=claim.get("observed_at_iso"),
+            created_by=created_by,
+            claim=claim,
+        )
+        created.append(evidence.evidence_id)
+    return {"created_evidence_ids": created, "errors": adapter.errors}

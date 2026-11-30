@@ -204,3 +204,36 @@ def test_propose_groups_endpoint(client):
 def test_propose_groups_unknown_analysis_404(client):
     resp = client.post("/api/incidents/propose-groups", json={"analysis_ids": ["missing"]})
     assert resp.status_code == 404
+
+
+def test_evidence_claim_and_csv_import(client):
+    incident_id = client.post("/api/incidents", json={"title": "Claims"}).json()["incident_id"]
+    resp = client.post(f"/api/incidents/{incident_id}/evidence", json={
+        "evidence_type": "PATROL_REPORT",
+        "claim": {"kind": "CAUSE", "source_system": "PATROL", "value": "layang", "status": "CONFIRMED"},
+    })
+    assert resp.status_code == 200 and resp.json()["claim"]["value"] == "LAYANG"
+    bad = client.post(f"/api/incidents/{incident_id}/evidence", json={
+        "evidence_type": "PATROL_REPORT", "claim": {"kind": "NOPE", "source_system": "PATROL"},
+    })
+    assert bad.status_code == 422
+    csv_text = "kind,source_system,value,distance_km,status\nLOCATION,SMDE_RIFLE,,12.5,REPORTED\nCAUSE,BOGUS,petir,,REPORTED\n"
+    resp = client.post(f"/api/incidents/{incident_id}/evidence/import",
+                       files={"file": ("rifle.csv", csv_text.encode(), "text/csv")})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["created_evidence_ids"]) == 1 and body["errors"][0]["line"] == 3
+
+
+def test_reconstruction_carries_external_evidence(client):
+    incident_id = client.post("/api/incidents", json={"title": "With claims"}).json()["incident_id"]
+    analysis_id = _upload_payload(client, sr.transient_slg_successful_reclose())
+    assert client.post(f"/api/incidents/{incident_id}/records", json={"analysis_id": analysis_id}).status_code == 200
+    client.post(f"/api/incidents/{incident_id}/evidence", json={
+        "evidence_type": "PATROL_REPORT",
+        "claim": {"kind": "CAUSE", "source_system": "PATROL", "value": "PETIR", "status": "CONFIRMED", "source_ref": "P-9"},
+    })
+    resp = client.post(f"/api/incidents/{incident_id}/reconstruct", json={})
+    assert resp.status_code == 200
+    ext = resp.json()["physical_cause_evidence"]["external_evidence"]
+    assert ext["incident_root_cause"] == "PETIR" and ext["root_cause_basis"] == ["P-9"]
