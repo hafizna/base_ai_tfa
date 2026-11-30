@@ -89,6 +89,12 @@ class ContextRegistry:
         if row and row[0]:
             return Resolution(row[0], set(row[1]), "crosswalk")
         own = self.lookup_text(station)
+        sites = {re.sub(r"\d+$", "", c.split("@")[0]) for c in own}
+        if len(own) > 1 and len(sites) == 1:
+            # Buses of one complex (KSGHN, KSGHN7): GITET or 500 kV picks the
+            # 500 kV code, anything else the plain one.
+            extra_high = bool(re.search(r"GITET|500\s*KV", station.upper()))
+            own = sorted(own, key=lambda c: (not c.endswith("7")) if extra_high else c.endswith("7"))[:1]
         if len(own) != 1:
             return Resolution()
         code = own[0]
